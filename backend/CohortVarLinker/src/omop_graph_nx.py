@@ -5,6 +5,32 @@ from typing import Dict, List, Optional, Tuple
 from collections import deque, OrderedDict
 from .data_model import MappingRelation
 
+
+def _allow_numpy2_pickles() -> None:
+    """Let numpy 1.x load a graph pickled under numpy 2.x (the explorer's
+    backend is locked to numpy 1.26). numpy 2 renamed numpy.core to numpy._core,
+    and its pickles refer to numpy._core.<submodule>, which numpy 1.26 lacks
+    (numeric, for one): register the numpy 1 modules under those names. Under
+    numpy 2 the names already exist and nothing changes.
+
+    Called just before pickle.load rather than at import: registering the
+    names before pandas is imported makes pandas crash on import (it probes
+    numpy._core to tell the numpy version).
+
+    Explorer-side patch: this file comes from CohortVarLinker, and an update of
+    it dropped the earlier shim (ef0e639e), so re-check it after each sync.
+    """
+    import sys
+    import numpy
+    if int(numpy.__version__.split(".")[0]) >= 2:
+        return
+    import numpy.core
+    import numpy.core.numeric, numpy.core.multiarray, numpy.core.umath  # noqa: E401
+    import numpy.core.fromnumeric, numpy.core.shape_base, numpy.core.function_base  # noqa: E401
+    sys.modules.setdefault("numpy._core", numpy.core)
+    for sub in ("numeric", "multiarray", "umath", "fromnumeric", "shape_base", "function_base"):
+        sys.modules.setdefault(f"numpy._core.{sub}", sys.modules[f"numpy.core.{sub}"])
+
 # LOINC_REQUIRED_AXES = ['component', 'system', 'time_aspect']
 # LOINC_IGNORABLE_AXES = ['property', 'method', 'scale_type', 'specimen']
 LOINC_REQUIRED_AXES = ["component", "time_aspect"]
@@ -1042,6 +1068,7 @@ class OmopGraphNX:
     def load_graph(self, path):
         if not path.endswith(".gz") and os.path.exists(path + ".gz"):
             path += ".gz"
+        _allow_numpy2_pickles()
         with gzip.open(path, "rb") as f:
             data = pickle.load(f)
         if isinstance(data, dict) and 'graph' in data:
