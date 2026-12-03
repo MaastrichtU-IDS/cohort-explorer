@@ -46,7 +46,13 @@ services:
           cpus: '1.0'
 
   qdrant:
-    image: qdrant/qdrant:v1.9.1
+    # Same major.minor as the qdrant-client the backend resolves (1.13.2 on its
+    # Python 3.11; langchain-qdrant 0.2 needs a 1.10+ client and server). Qdrant
+    # only guarantees reading storage of the previous minor version, so an
+    # existing qdrant_data volume from 1.9.1 is upgraded one minor version at a
+    # time: start v1.10.1, v1.11.5 and v1.12.6 once each before this one (or
+    # rebuild the index from the source files instead).
+    image: qdrant/qdrant:v1.13.6
     restart: unless-stopped
     ports:
       - "6333:6333"
