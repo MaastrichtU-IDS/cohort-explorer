@@ -237,13 +237,38 @@ def _standard_counterparts(g: Any, cid: Optional[int]) -> list[int]:
     return out
 
 
+# The vocabulary names the graph stores, by the prefix written in the
+# dictionary, compared lower-cased without spaces, dashes or underscores.
+_PREFIX_GRAPH_VOCABS = {
+    "SNOMED": {"snomed", "snomedveterinary"},
+    "OMOP": {"omopextension", "omop"},
+    "OMOPGENOMIC": {"omopgenomic"},
+    "UKBIOBANK": {"ukbiobank"},
+}
+
+
+def _squash(name: str) -> str:
+    return re.sub(r"[\s_\-]+", "", (name or "").lower())
+
+
+def _vocab_agrees(prefix: str, graph_vocab: str) -> bool:
+    """Whether the vocabulary a code's prefix names is the one the graph holds
+    the concept in (SNOMED written for a LOINC concept does not agree)."""
+    if not prefix or not graph_vocab:
+        return True
+    prefix = _VOCAB_ALIASES.get(prefix.upper(), prefix.upper())
+    return _squash(graph_vocab) in _PREFIX_GRAPH_VOCABS.get(prefix, {_squash(prefix)})
+
+
 def _codes_agree(given_vocab: str, given_code: str, vocab: str, code: str) -> bool:
-    """Whether a written code is the code of a record. Vocabulary names differ
-    in spelling (SNOMEDCT, SNOMED), so only the code is compared, with case
-    ignored except for UCUM, where case carries meaning."""
+    """Whether a written code is the code of the graph's record of its OMOP id:
+    the same vocabulary, and the same code, with case ignored except for UCUM,
+    where case carries meaning (A is ampere, a is year)."""
     if not code:
         return True
-    if given_vocab in _UCUM or (vocab or "").upper() == "UCUM":
+    if not _vocab_agrees(given_vocab, vocab):
+        return False
+    if given_vocab == "UCUM" or (vocab or "").upper() == "UCUM":
         return given_code == code
     return given_code.lower() == code.lower()
 
@@ -332,8 +357,19 @@ def check_dictionary(dict_path: str) -> dict[str, Any]:
                                                f"it may be deprecated, or from a vocabulary that is not loaded, so it could "
                                                f"not be checked.")})
                 continue
+            # S10: the code and the OMOP id must name the same concept: the
+            # graph's record of the id has the dictionary's vocabulary and code.
             if not _codes_agree(a["vocab"], a["bare_code"], rec["vocabulary"], rec["code"]):
-                continue  # S10, reported by the concept check
+                held = f"{rec['vocabulary']}:{rec['code']}"
+                if (_vocab_agrees(a["vocab"], rec["vocabulary"]) and a["bare_code"].lower() == rec["code"].lower()):
+                    why = (f"the code differs from the vocabulary's {held} only in capitalization, which matters "
+                           f"in {rec['vocabulary']}")
+                else:
+                    why = f"in the local OMOP vocabulary, OMOP id {a['omop_id']} is '{rec['name']}' with code {held}"
+                issues.append({"type": "concepts.code_id_mismatch", "variable": variable, "row": row_no,
+                               "field": a["field"],
+                               "message": f"The dictionary gives {concept}, but {why}."})
+                continue  # whatever else is said about it would be about the wrong concept
 
             # S11: domain for the field. Plain wording: what the dictionary says,
             # and what the concept's domain actually is.

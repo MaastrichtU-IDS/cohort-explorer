@@ -95,7 +95,7 @@ ISSUE_TYPES: dict[str, tuple[str, str, str, Optional[str]]] = {
     "syntax.orphan_concept": ("syntax", "Orphan concept annotation", "Category, unit, visit or additional-context concepts on a row without the categories, unit, visit or variable concept they describe.", "S8"),
     "syntax.concept_count_mismatch": ("syntax", "Concept count mismatch", "Concept names, codes, OMOP ids and categories differ in number.", "S9"),
     "syntax.other": ("syntax", "Other syntax issue", "A dictionary problem of another kind.", None),
-    "concepts.code_id_mismatch": ("concepts", "Concept code and ID disagree", "The concept code and the OMOP id refer to different concepts, or the id does not exist.", "S10"),
+    "concepts.code_id_mismatch": ("concepts", "Concept code and ID disagree", "In the local OMOP vocabulary, the OMOP id is a concept of another vocabulary or with another code than the dictionary gives.", "S10"),
     "concepts.wrong_vocabulary": ("concepts", "Wrong vocabulary", "A concept from a vocabulary not accepted for its field, such as a unit that is not UCUM.", "S11"),
     "concepts.wrong_domain": ("concepts", "Wrong domain", "A concept whose OMOP domain does not fit its field or the row's DOMAIN.", "S11"),
     "concepts.non_standard": ("concepts", "Non-standard concept", "The concept maps to a standard concept in OMOP, which should be used instead.", "S12"),
@@ -427,9 +427,13 @@ _CONCEPT_COMPONENTS = [
 _CDE_DUPLICATES = re.compile(
     r"exist but|is empty but|Mismatch in number|Multiple .* found|must be strings|"
     r"Invalid data type for visit|depends on|Additional context depends", re.I)
+# S10 comes from our own pass against the local OMOP graph (concept_semantics),
+# as the framework defines it; the validator's verdicts on code and id are
+# dropped, since for an id the graph does not hold it falls back to an Athena
+# search, which the framework does not use (and which passes what it cannot find).
+_CDE_S10 = re.compile(r"do not match|only in capitalization|matched but|Neither concept_id nor concept_code|"
+                      r"Athena returned no candidates|Athena API not reachable", re.I)
 _CDE_TYPES = [
-    ("concepts.code_id_mismatch", re.compile(
-        r"do not match|only in capitalization|matched but|Neither concept_id nor concept_code", re.I)),
     ("concepts.wrong_vocabulary", re.compile(r"Vocabulary prefix missing/unknown", re.I)),
 ]
 # "label= FAIL: description" items joined by "; " for a list component. A
@@ -460,7 +464,7 @@ def _cde_failures(description: str) -> list[tuple[Optional[str], str]]:
 def _cde_issue_type(reason: str) -> Optional[str]:
     """The issue type of one failing verdict, or None when the syntax check
     already reports it."""
-    if _CDE_DUPLICATES.search(reason):
+    if _CDE_DUPLICATES.search(reason) or _CDE_S10.search(reason):
         return None
     for issue_type, pattern in _CDE_TYPES:
         if pattern.search(reason):
@@ -560,12 +564,7 @@ def _check_cohort_concepts(cohort_id: str) -> dict[str, Any]:
         # S10 to S14 beyond what the validator checks (src/concept_semantics.py).
         from src.concept_semantics import check_dictionary
         semantics = check_dictionary(path)
-        reported = {(i["variable"], i.get("field")) for i in record["issues"]
-                    if i["type"] == "concepts.code_id_mismatch"}
-        for issue in semantics["issues"]:
-            if issue["type"] == "concepts.code_id_mismatch" and (issue["variable"], issue.get("field")) in reported:
-                continue  # the validator already named this disagreement
-            record["issues"].append(issue)
+        record["issues"].extend(semantics["issues"])
         return record
     except Exception as e:
         logger.warning("concept check failed for %s: %s", cohort_id, e)
@@ -661,6 +660,20 @@ def _c1_names(folder: str, filename: str, column: str) -> Optional[list[str]]:
     return [str(v).strip() for v in df.get(column, pd.Series(dtype=str)).tolist() if str(v).strip()]
 
 
+# The patient identifier's concepts, as the profiling recognises it (eda_scripts).
+_PATIENT_OMOP_IDS = {"4086934", "40757164"}
+_PATIENT_CONCEPT_CODE = "184107009"
+
+
+def _is_patient_id_concept(omop_id: Any, concept_code: Any) -> bool:
+    oid = str(omop_id or "").strip()
+    oid = oid[:-2] if oid.endswith(".0") else oid
+    code = str(concept_code or "").strip().lower()
+    code = code[:-2] if code.endswith(".0") else code
+    return (oid in _PATIENT_OMOP_IDS or _PATIENT_CONCEPT_CODE in code
+            or any(code in (pid, f"omop:{pid}") for pid in _PATIENT_OMOP_IDS))
+
+
 def _integrity_issues_for(cohort: str, path: str, version: str,
                           facts: Optional[dict[str, Any]] = None) -> list[dict[str, Any]]:
     from src.upload import get_latest_datadictionary, normalize_column_name
@@ -712,11 +725,16 @@ def _integrity_issues_for(cohort: str, path: str, version: str,
         profiled = {str(k).strip().lower() for k in entries}
         df = pd.read_csv(dictionary_path, na_values=[""], keep_default_na=False, dtype=str).fillna("")
         df.columns = [normalize_column_name(c) for c in df.columns]
-        for name in df.get("VARIABLENAME", pd.Series(dtype=str)).tolist():
-            name = str(name).strip()
-            if name and name.lower() not in profiled and name.lower() not in skipped:
-                add("integrity.variable_not_in_data", name,
-                    f"The profiling of {when} has no column of this name.")
+        # The patient identifier is never profiled (nor kept in a shuffled
+        # sample), so its absence says nothing about the data. Recognised by
+        # its concept, as the profiling does, whatever its name.
+        for _, drow in df.iterrows():
+            name = str(drow.get("VARIABLENAME", "")).strip()
+            if not name or name.lower() in profiled or name.lower() in skipped:
+                continue
+            if _is_patient_id_concept(drow.get("VARIABLE OMOP ID"), drow.get("VARIABLE CONCEPT CODE")):
+                continue
+            add("integrity.variable_not_in_data", name, f"The profiling of {when} has no column of this name.")
 
     # I4 to I6, measured in the enclave (v2 profiling from the version that
     # added them on; an older profiling has no "integrity" block).
