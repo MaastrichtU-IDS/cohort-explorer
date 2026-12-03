@@ -9,7 +9,7 @@
 // the explore page with the cohort's owners, and which types.
 
 import React, {useCallback, useEffect, useMemo, useState} from 'react';
-import {Play, RefreshCw} from 'react-feather';
+import {CheckCircle, Play, RefreshCw} from 'react-feather';
 import {useRouter} from 'next/router';
 import {apiUrl} from '@/utils';
 import AdminOnly from '@/components/AdminOnly';
@@ -192,6 +192,21 @@ function DataQualityPage() {
     return () => clearInterval(timer);
   }, [job?.running, load]);
 
+  // Check every cohort: the concept check of each in the background, and every
+  // other check recomputed at the next load. Its end is recorded on the server.
+  const runFullCheck = async () => {
+    if (!window.confirm('Check all cohorts? Every check is recomputed, and the concept-code check runs for every cohort in the background, which takes a while.')) return;
+    setJobError(null);
+    try {
+      const r = await fetch(`${apiUrl}/api/data-quality/full-check`, {method: 'POST', credentials: 'include'});
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `HTTP ${r.status}`);
+      setJob(await r.json());
+      load();
+    } catch (e: any) {
+      setJobError(e?.message || 'Could not start the check of all cohorts');
+    }
+  };
+
   const runConceptCheck = async (forCohort: string) => {
     setJobError(null);
     try {
@@ -231,7 +246,12 @@ function DataQualityPage() {
   return (
     <div className="container mx-auto p-6 max-w-[90rem]">
       <div className="relative mb-4">
-        <h1 className="text-3xl font-bold text-center">Data Quality Dashboard</h1>
+        <h1 className="text-3xl font-bold text-center">
+          {/* Back to the dashboard's home, the cohort cards. */}
+          <button className="hover:underline underline-offset-4" onClick={() => setCohort('')} title="Back to all cohorts">
+            Data Quality Dashboard
+          </button>
+        </h1>
         <div className="absolute right-0 top-1/2 -translate-y-1/2">
           <button className="btn btn-ghost btn-sm" onClick={load} title="Refresh">
             <RefreshCw size={16} />
@@ -248,7 +268,40 @@ function DataQualityPage() {
       ) : !data ? null : !cohort ? (
         // --- landing: the picker and one card per cohort ---
         <>
-          <div className="mb-6">{picker}</div>
+          <div className="mb-4">{picker}</div>
+          {/* Check every cohort, and when that was last done. */}
+          <div className="flex flex-col items-center gap-1 mb-6 text-sm">
+            {job?.running ? (
+              <div className="flex items-center gap-2 text-base-content/80">
+                <span className="loading loading-spinner loading-sm" />
+                {job.full
+                  ? <>Checking all cohorts: {job.current || '…'} ({job.done} of {job.total})</>
+                  : <>A concept check of {job.current || '…'} is running</>}
+              </div>
+            ) : (
+              <button className="btn btn-primary btn-sm gap-2" onClick={runFullCheck}>
+                <CheckCircle size={14} /> Check all cohorts
+              </button>
+            )}
+            <div className="text-xs text-base-content/60 text-center">
+              {data.sources.last_full_check?.finished_at ? (
+                <>
+                  Last full check: {fmtDayFirst(data.sources.last_full_check.finished_at)}
+                  {data.sources.last_full_check.by && ` by ${data.sources.last_full_check.by}`}
+                  {` · ${data.sources.last_full_check.completed ?? 0} of ${data.sources.last_full_check.cohorts ?? 0} cohorts`}
+                  {data.sources.last_full_check.started_at && (() => {
+                    const minutes = Math.round((new Date(data.sources.last_full_check!.finished_at!).getTime()
+                      - new Date(data.sources.last_full_check!.started_at!).getTime()) / 60000);
+                    return ` · took ${minutes < 1 ? 'under a minute' : `${minutes} min`}`;
+                  })()}
+                  {data.sources.last_full_check.error && (
+                    <span className="text-error"> · stopped: {data.sources.last_full_check.error}</span>
+                  )}
+                </>
+              ) : 'No full check of all cohorts has been run yet.'}
+            </div>
+            {jobError && <div className="text-error text-xs">{jobError}</div>}
+          </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 max-w-6xl mx-auto">
             {cardCohorts.map(c => {
               const s = summaries[c];
@@ -271,13 +324,6 @@ function DataQualityPage() {
                 </button>
               );
             })}
-          </div>
-          <div className="flex flex-wrap items-center justify-center gap-3 mt-8 text-sm text-base-content/70">
-            Concept codes:{' '}
-            {job?.running
-              ? `checking ${job.current || '…'} (${job.done} of ${job.total} cohorts)`
-              : `checked for ${Object.values(data.sources.concepts.cohorts || {}).filter(c => c.checked_at).length} of ${data.cohorts.length} cohorts`}
-            {job?.running && <span className="loading loading-spinner loading-sm" />}
           </div>
         </>
       ) : (

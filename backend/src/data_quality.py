@@ -477,10 +477,56 @@ def _concept_results_path() -> str:
 
 
 _concept_lock = threading.Lock()
-_concept_job: dict[str, Any] = {
-    "running": False, "started_at": None, "finished_at": None,
-    "done": 0, "total": 0, "current": None, "error": None,
-}
+
+# The background concept check's state, on disk rather than in memory: the
+# backend runs several workers, and the page polling for progress may reach
+# any of them. A run whose heartbeat is older than this was cut off (a restart).
+_JOB_STALE_AFTER_SECONDS = 2 * 3600
+_IDLE_JOB: dict[str, Any] = {"running": False, "started_at": None, "finished_at": None,
+                             "done": 0, "total": 0, "current": None, "error": None, "full": False}
+
+
+def _job_path() -> str:
+    return os.path.join(settings.data_folder, "data_quality", "concept_job.json")
+
+
+def _last_full_check_path() -> str:
+    return os.path.join(settings.data_folder, "data_quality", "last_full_check.json")
+
+
+def _read_json_file(path: str) -> dict[str, Any]:
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_json_file(path: str, data: dict[str, Any]) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1, default=str)
+    os.replace(tmp, path)
+
+
+def _read_job() -> dict[str, Any]:
+    job = {**_IDLE_JOB, **_read_json_file(_job_path())}
+    if job.get("running"):
+        try:
+            beat = datetime.fromisoformat(str(job.get("heartbeat") or job.get("started_at")))
+            if (datetime.now() - beat).total_seconds() > _JOB_STALE_AFTER_SECONDS:
+                job.update(running=False, current=None, error=job.get("error") or "The run was cut off (the backend restarted).")
+        except (TypeError, ValueError):
+            pass
+    return job
+
+
+def _update_job(**changes: Any) -> dict[str, Any]:
+    job = {**_read_job(), **changes, "heartbeat": datetime.now().isoformat(timespec="seconds")}
+    _write_json_file(_job_path(), job)
+    return job
 
 
 def _load_concept_results() -> dict[str, Any]:
@@ -578,17 +624,25 @@ def _check_cohort_concepts(cohort_id: str) -> dict[str, Any]:
 
 
 def _run_concept_check(cohort_ids: list[str]) -> None:
+    error = None
     try:
-        for cohort_id in cohort_ids:
-            _concept_job["current"] = cohort_id
+        for index, cohort_id in enumerate(cohort_ids):
+            _update_job(current=cohort_id, done=index)
             _save_concept_result(cohort_id, _check_cohort_concepts(cohort_id))
-            _concept_job["done"] += 1
+        _update_job(done=len(cohort_ids))
     except Exception as e:
         logger.exception("concept check run failed")
-        _concept_job["error"] = str(e)
+        error = str(e)
     finally:
-        _concept_job.update(running=False, current=None,
-                            finished_at=datetime.now().isoformat(timespec="seconds"))
+        job = _update_job(running=False, current=None, error=error,
+                          finished_at=datetime.now().isoformat(timespec="seconds"))
+        if job.get("full"):
+            # A full check of every cohort: kept, with when and by whom, for the dashboard.
+            _write_json_file(_last_full_check_path(), {
+                "started_at": job.get("started_at"), "finished_at": job.get("finished_at"),
+                "by": job.get("started_by"), "cohorts": job.get("total"),
+                "completed": job.get("done"), "error": error,
+            })
 
 
 def _concept_issues(cohort_ids: list[str]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -1173,7 +1227,9 @@ def _collect_all() -> dict[str, Any]:
         "issues": issues,
         "sources": {
             "syntax": {"checked_at": syntax.get("generated_at")},
-            "concepts": {"cohorts": concept_status, "job": dict(_concept_job)},
+            "concepts": {"cohorts": concept_status, "job": _read_job()},
+            # The last check of every cohort started from the dashboard's home.
+            "last_full_check": _read_json_file(_last_full_check_path()) or None,
             "values": {"read_at": values_read_at},
         },
     }
@@ -1408,17 +1464,47 @@ def start_concept_check(cohort: Optional[str] = None, user: Any = Depends(get_cu
         targets = [match]
     else:
         targets = cohorts
+    return _start_concept_job(targets, user, full=False)
+
+
+def _start_concept_job(targets: list[str], user: dict[str, Any], full: bool) -> dict[str, Any]:
     with _concept_lock:
-        if _concept_job["running"]:
+        if _read_job().get("running"):
             raise HTTPException(status_code=409, detail="A concept check is already running.")
-        _concept_job.update(running=True, started_at=datetime.now().isoformat(timespec="seconds"),
-                            finished_at=None, done=0, total=len(targets), current=None, error=None,
-                            cohorts=targets)
+        job = {**_IDLE_JOB, "running": True, "started_at": datetime.now().isoformat(timespec="seconds"),
+               "total": len(targets), "cohorts": targets, "full": full, "started_by": user.get("email"),
+               "heartbeat": datetime.now().isoformat(timespec="seconds")}
+        _write_json_file(_job_path(), job)
     threading.Thread(target=_run_concept_check, args=(targets,), daemon=True).start()
-    return dict(_concept_job)
+    return job
+
+
+def _clear_check_caches() -> None:
+    """Forget every cached check result, so the next load recomputes them all."""
+    from src import suspect_values
+    with _syntax_lock:
+        _syntax_cache.update(signature=None, data=None)
+    with _integrity_lock:
+        _integrity_cache.update(signature=None, issues=None)
+    with _extended_lock:
+        _extended_cache.update(signature=None, issues=None)
+    with _dictionary_lock:
+        _dictionary_cache.clear()
+    with suspect_values._cache_lock:
+        suspect_values._cache.update(signature=None)
+
+
+@router.post("/data-quality/full-check")
+def start_full_check(user: Any = Depends(get_current_user)) -> dict[str, Any]:
+    """Check every cohort: the concept check of every cohort in the background,
+    and every other check recomputed from scratch at the next load. When it
+    ends, when and by whom is kept for the dashboard."""
+    _require_admin(user)
+    _clear_check_caches()
+    return _start_concept_job(_known_cohorts(), user, full=True)
 
 
 @router.get("/data-quality/concept-check/status")
 def concept_check_status(user: Any = Depends(get_current_user)) -> dict[str, Any]:
     _require_admin(user)
-    return dict(_concept_job)
+    return _read_job()

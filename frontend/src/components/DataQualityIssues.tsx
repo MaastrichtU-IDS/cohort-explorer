@@ -144,6 +144,19 @@ export interface ConceptJob {
   total: number;
   current?: string | null;
   error?: string | null;
+  // A check of every cohort, started from the dashboard's home.
+  full?: boolean;
+  started_by?: string | null;
+}
+
+// The last check of every cohort: when it ran, who started it, how far it got.
+export interface FullCheck {
+  started_at?: string | null;
+  finished_at?: string | null;
+  by?: string | null;
+  cohorts?: number | null;
+  completed?: number | null;
+  error?: string | null;
 }
 
 export interface Payload {
@@ -168,6 +181,7 @@ export interface Payload {
     syntax: {checked_at?: string | null};
     concepts: {cohorts: Record<string, {checked_at?: string | null; stale?: boolean; status?: string}>; job: ConceptJob};
     values: {read_at?: string | null};
+    last_full_check?: FullCheck | null;
   };
 }
 
