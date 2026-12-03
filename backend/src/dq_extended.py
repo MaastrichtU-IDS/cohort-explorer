@@ -156,9 +156,15 @@ def dictionary_issues(cohort: str, index: dict[str, Any]) -> list[dict[str, Any]
 # C1 to C3, P1, P4, P5, from the profiling of one cohort
 # ---------------------------------------------------------------------------
 
-# Share of a variable's rows that are empty or coded missing from which C1
-# reports it.
-HIGH_MISSINGNESS = 0.5
+# C1: a variable is reported when at least HIGH_MISSINGNESS of its rows hold
+# no value and it is at least MISSINGNESS_ABOVE_VISIT emptier than the typical
+# variable of its visit. Follow-up visits are emptier through dropout, which the
+# framework does not count as missing, so a visit's own level is the yardstick.
+HIGH_MISSINGNESS = 0.8
+MISSINGNESS_ABOVE_VISIT = 0.4
+# A visit needs this many profiled variables for its own typical level; with
+# fewer, the cohort's typical level stands in.
+MIN_VARIABLES_PER_VISIT = 5
 # Relative difference from which a count and the dictionary's COUNT or NA disagree.
 COUNT_TOLERANCE = 0.05
 # C2, per variable: a difference counts only past both of these, so rounding,
@@ -254,6 +260,7 @@ def profile_issues(cohort: str, entries: dict[str, Any], version: str, index: Op
     row_counts = [c["rows"] for c in (_profile_counts(e, version) for e in entries.values() if isinstance(e, dict)) if c["rows"]]
     count_compared = 0
     count_findings: list[tuple[str, Optional[int], str]] = []
+    missing_shares: list[tuple[str, Optional[int], float, int, int, int, str]] = []
     n_records: Optional[int] = int(pd.Series(row_counts).mode().iloc[0]) if row_counts else None
     for name, entry in entries.items():
         if not isinstance(entry, dict):
@@ -272,13 +279,11 @@ def profile_issues(cohort: str, entries: dict[str, Any], version: str, index: Op
         row_no = dict_entry["row"] if dict_entry else None
         kind = _profile_kind(entry)
 
-        # C1: much of the variable is missing.
+        # C1: collected here, judged against the variable's visit below.
         if counts["rows"]:
             empty, coded = counts["empty"] or 0, counts["coded"] or 0
-            share = (empty + coded) / counts["rows"]
-            if share >= HIGH_MISSINGNESS:
-                add("completeness.high_missingness", name, row_no,
-                    f"{share:.0%} of the {counts['rows']} rows hold no value: {empty} empty and {coded} with a missing code")
+            visit = (_blank(norm.get("VISITS")) or "").strip().lower() if dict_entry else ""
+            missing_shares.append((name, row_no, (empty + coded) / counts["rows"], empty, coded, counts["rows"], visit))
 
         if not dict_entry:
             continue
@@ -351,6 +356,23 @@ def profile_issues(cohort: str, entries: dict[str, Any], version: str, index: Op
                     add("plausibility.impossible_date", name, row_no, f"The {label} date, {value.strftime('%d.%m.%Y')}, is in the future")
                 if bound == "min" and value < date(1900, 1, 1):
                     add("plausibility.impossible_date", name, row_no, f"The {label} date, {value.strftime('%d.%m.%Y')}, is before 1900")
+
+    # C1: against the typical missingness of the variable's visit.
+    if missing_shares:
+        typical_cohort = float(pd.Series([m[2] for m in missing_shares]).median())
+        by_visit: dict[str, list[float]] = {}
+        for m in missing_shares:
+            by_visit.setdefault(m[6], []).append(m[2])
+        typical = {v: float(pd.Series(xs).median()) for v, xs in by_visit.items() if v and len(xs) >= MIN_VARIABLES_PER_VISIT}
+        for name, row_no, share, empty, coded, n_rows, visit in missing_shares:
+            reference = typical.get(visit, typical_cohort)
+            if share < HIGH_MISSINGNESS or share - reference < MISSINGNESS_ABOVE_VISIT:
+                continue
+            peers = f"the variables of its visit ({visit}) typically miss {reference:.0%}" if visit in typical \
+                else f"the cohort's variables typically miss {reference:.0%}"
+            add("completeness.high_missingness", name, row_no,
+                f"{share:.0%} of the {n_rows} rows hold no value ({empty} empty, {coded} with a missing code), "
+                f"while {peers}")
 
     # C2, per variable or for the whole cohort.
     if count_findings and len(count_findings) > count_compared * COUNT_SYSTEMATIC_SHARE:
