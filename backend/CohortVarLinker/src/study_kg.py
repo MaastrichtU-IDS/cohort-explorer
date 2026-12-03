@@ -116,7 +116,7 @@ def generate_studies_kg(filepath: str) -> Graph:
             # # print(row["Primary objective"])
             po_value = row["study objective"].lower().strip() if pd.notna(row["study objective"]) else ""
             objective_uri = URIRef(study_uri + "/objective_specification") 
-            g.add((protocol_uri, RDFS.label, Literal("objective specification", datatype=XSD.string), metadata_graph))
+            g.add((objective_uri, RDFS.label, Literal("objective specification", datatype=XSD.string), metadata_graph))
             g.add((protocol_uri, OntologyNamespaces.RO.value.has_part, objective_uri,metadata_graph))
             g.add((objective_uri, RDF.type, OntologyNamespaces.OBI.value.objective_specification,metadata_graph))
             g.add((objective_uri, OntologyNamespaces.CMEO.value.has_value, Literal(po_value, datatype=XSD.string),metadata_graph))
@@ -323,7 +323,7 @@ def add_eligibility_criterion(g: Graph, row: pd.Series, study_uri: URIRef, proto
     for morbidity in morbidities:
         morbidity = morbidity.strip()
         if morbidity:
-            dynamic_morbidity_uri = URIRef(OntologyNamespaces.OBI.value + normalize_text(morbidity))
+            dynamic_morbidity_uri = URIRef(output_population_uri + "/morbidity/" + normalize_text(morbidity))
             g.add((output_population_uri, OntologyNamespaces.RO.value.has_characteristic, dynamic_morbidity_uri, metadata_graph))
             g.add((dynamic_morbidity_uri, OntologyNamespaces.RO.value.is_characteristic_of, output_population_uri, metadata_graph))
             g.add((dynamic_morbidity_uri, RDF.type, OntologyNamespaces.OBI.value.morbidity, metadata_graph))
@@ -446,7 +446,7 @@ def add_exclusion_criterion(g: Graph, row: pd.Series, study_uri: URIRef, eligibi
     exclusion_criteria_columns = [ col for col in row.keys() if "exclusion criterion" in str(col).lower() ]
     for col in exclusion_criteria_columns:
         exclusion_criterion_name = normalize_text(col)
-        dynamic_exclusion_criterion_type = URIRef(OntologyNamespaces.CMEO.value + "/" + exclusion_criterion_name)
+        dynamic_exclusion_criterion_type = URIRef(OntologyNamespaces.CMEO.value + exclusion_criterion_name)
         ec_all_values = row[col].lower().split(";") if pd.notna(row[col]) else ""
         for exclusion_criteria_value in ec_all_values:
             exclusion_criteria_value = exclusion_criteria_value.strip()
