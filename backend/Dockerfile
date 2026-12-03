@@ -29,4 +29,4 @@ ENV PYTHONPATH="/app"
 # needs the GIL, so a long stretch of C-level work during a mapping run starved
 # it and the worker was killed mid-mapping ("Child process [..] died", no stack).
 # A worker really hung for two minutes is still restarted.
-ENTRYPOINT ["uv", "run", "uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "80", "--workers", "4", "--timeout-worker-healthcheck", "120" ]
+ENTRYPOINT ["uv", "run", "uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "80", "--workers", "8", "--timeout-worker-healthcheck", "120" ]
