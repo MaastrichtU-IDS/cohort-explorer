@@ -17,6 +17,7 @@ import {
   fetchConversation,
   fetchUsageSummary
 } from '@/components/ai/chatClient';
+import ExportConversationPdf from '@/components/ai/ExportConversationPdf';
 
 const PATH_LABELS: Record<string, string> = {
   chat: 'Chat',
@@ -289,6 +290,7 @@ export default function AiHistoryPage() {
               <th className="text-right">Msgs</th>
               <th className="text-right">Duration</th>
               <th>First message</th>
+              <th className="w-8"></th>
             </tr>
           </thead>
           <tbody>
@@ -315,11 +317,14 @@ export default function AiHistoryPage() {
                   {fmtDuration(c.duration_seconds)}
                 </td>
                 <td className="max-w-md truncate text-xs text-base-content/70">{c.preview}</td>
+                <td onClick={e => e.stopPropagation()}>
+                  <ExportConversationPdf compact load={() => fetchConversation(c.id)} />
+                </td>
               </tr>
             ))}
             {!loading && items.length === 0 && (
               <tr>
-                <td colSpan={6} className="text-center text-base-content/50 py-8">
+                <td colSpan={7} className="text-center text-base-content/50 py-8">
                   No conversations match these filters.
                 </td>
               </tr>
@@ -343,6 +348,13 @@ export default function AiHistoryPage() {
           >
             <div className="flex items-center justify-between px-6 py-4 border-b border-base-300">
               <h3 className="font-bold">Conversation</h3>
+              {detail && (
+                <ExportConversationPdf
+                  messages={detail.messages}
+                  startedAt={detail.started_at}
+                  className="btn btn-sm btn-ghost gap-1.5 ml-auto mr-2"
+                />
+              )}
               <button
                 className="btn btn-sm btn-ghost btn-circle"
                 onClick={() => {

@@ -37,6 +37,7 @@ import {
   LocalModelNote,
   MessageList
 } from '@/components/ai/ui';
+import ExportConversationPdf from '@/components/ai/ExportConversationPdf';
 
 // Distinct color per keyword theme (deterministic: same keyword -> same color).
 // Full class strings so Tailwind's JIT keeps them.
@@ -632,9 +633,9 @@ function PastConversations({
                 )}
                 <ul className="px-3 py-3 space-y-1">
                   {items.map(c => (
-                    <li key={c.id}>
+                    <li key={c.id} className="flex items-center gap-1 rounded-xl hover:bg-base-200 transition-colors pr-2">
                       <button
-                        className="w-full text-left rounded-xl px-3 py-2.5 hover:bg-base-200 transition-colors"
+                        className="flex-1 min-w-0 text-left px-3 py-2.5"
                         onClick={() => openDetail(c.id)}
                       >
                         <div className="text-sm text-base-content/80 truncate">{c.preview || '(empty)'}</div>
@@ -642,6 +643,7 @@ function PastConversations({
                           {fmtWhen(c.updated_at)} · {c.message_count} message{c.message_count === 1 ? '' : 's'}
                         </div>
                       </button>
+                      <ExportConversationPdf compact load={() => fetchConversation(c.id)} />
                     </li>
                   ))}
                 </ul>
@@ -669,9 +671,14 @@ function PastConversations({
                     </div>
                   ))}
                 </div>
-                <div className="px-5 py-4 border-t border-base-300">
+                <div className="px-5 py-4 border-t border-base-300 flex gap-2">
+                    <ExportConversationPdf
+                      messages={detail.messages}
+                      startedAt={detail.started_at}
+                      className="btn gap-2 btn-outline border-base-300"
+                    />
                     <button
-                      className="btn w-full gap-2 bg-blue-100 text-blue-900 hover:bg-blue-200 border-blue-300"
+                      className="btn flex-1 gap-2 bg-blue-100 text-blue-900 hover:bg-blue-200 border-blue-300"
                       disabled={disabled}
                       onClick={() => {
                         onResume(detail);
@@ -770,6 +777,9 @@ function ICareAI() {
         )}
         <h1 className="font-bold text-lg">iCARE-AI</h1>
         <ExperimentBadge />
+        {mode === 'chat' && chat.messages.length > 0 && (
+          <ExportConversationPdf messages={chat.messages} startedAt={chat.startedAt} disabled={chat.isStreaming} />
+        )}
         {chat.model && (
           <div className="ml-auto text-right leading-tight">
             <div className="text-xs text-base-content/50">model: {chat.model}</div>

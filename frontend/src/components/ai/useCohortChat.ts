@@ -79,6 +79,8 @@ export interface UseCohortChat {
   // Resume a stored conversation: restores the transcript and the conversation
   // identity, so follow-up turns keep updating the same history record.
   loadConversation: (detail: ConversationDetail) => void;
+  // When the current conversation started (ISO), for the PDF export.
+  startedAt: string | null;
 }
 
 export function useCohortChat(): UseCohortChat {
@@ -569,6 +571,7 @@ export function useCohortChat(): UseCohortChat {
     markSummaryViewed,
     stop,
     reset,
-    loadConversation
+    loadConversation,
+    startedAt: startedAtRef.current
   };
 }

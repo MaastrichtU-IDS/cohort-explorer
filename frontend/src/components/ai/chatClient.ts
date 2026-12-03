@@ -648,7 +648,12 @@ export async function fetchConversation(id: string): Promise<ConversationDetail>
   const res = await fetch(`${apiUrl}/api/chat/history/${encodeURIComponent(id)}`, {
     credentials: 'include'
   });
-  if (!res.ok) throw new Error(`Failed to load conversation (${res.status})`);
+  if (!res.ok) {
+    // The status rides along so callers can tell an ended session (401/403).
+    const err: Error & {status?: number} = new Error(`Failed to load conversation (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
   return await res.json();
 }
 
