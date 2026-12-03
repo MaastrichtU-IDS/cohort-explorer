@@ -7,12 +7,17 @@ Three sources, each turned into the same issue record:
   is cheap, so it runs live, cached until a dictionary file changes. Its
   messages are plain strings; _classify_syntax sorts them into types from the
   wording, which is all written in upload.py.
-- Concept codes: the OMOP/Athena check of the variable, category, unit, visit
-  and additional-context concepts. It queries the Athena API for every
-  concept, so it is never run by a page load: an admin starts it (for one
-  cohort or all), it runs in the background, and its findings are kept in
+- Concept codes: CohortVarLinker's concept check of the variable, category,
+  unit, visit and additional-context concepts, plus S11 to S14 against the
+  local OMOP vocabulary graph (concept_semantics.py). It is slow, so it is never
+  run by a page load: an admin starts it (for one cohort or all), it runs in
+  the background, and its findings are kept in
   {data_folder}/data_quality/concept_check.json with the dictionary they were
   computed from. A cohort whose dictionary changed since is marked stale.
+- Dictionary vs data, completeness and plausibility: the variable profiling
+  against the dictionary (I1 to I6, C1 to C3, P1, P4, P5), and across cohorts
+  (P8); dictionary-only additions to S1 and S7; the cross-study mapping files
+  against the dictionaries and the data (M1, M2, M4). See dq_extended.py.
 - Data values: the suspect values worklist, read from the variable profiling.
 
 Endpoints (admin):
@@ -53,6 +58,12 @@ CATEGORIES: list[dict[str, str]] = [
      "description": "Concept codes that do not match OMOP: wrong code, wrong name for the code, or a code that does not exist."},
     {"key": "integrity", "label": "Dictionary vs data",
      "description": "Whether the dictionary and the dataset describe the same thing, from the last variable profiling."},
+    {"key": "completeness", "label": "Completeness",
+     "description": "Whether the data is there, and whether missing is really missing."},
+    {"key": "plausibility", "label": "Plausibility",
+     "description": "Whether the values are allowed and believable."},
+    {"key": "mapping", "label": "Mapping",
+     "description": "Whether the cross-study mappings still fit the dictionary and the data."},
     {"key": "values", "label": "Data values",
      "description": "Values in the profiled data that are probably not real measurements."},
 ]
@@ -67,6 +78,9 @@ ISSUE_TYPES: dict[str, tuple[str, str, str, Optional[str]]] = {
     "syntax.concept_code_format": ("syntax", "Malformed concept code", "A concept code lacks its prefix or colon, uses an unknown prefix, or several codes share one cell.", "S1"),
     "syntax.omop_id_format": ("syntax", "Malformed OMOP id", "An OMOP id is not an integer, or several share one cell.", "S1"),
     "syntax.missing_code_format": ("syntax", "Malformed MISSING code", "A code in the MISSING column contains a space.", "S1"),
+    "syntax.units_on_non_numeric": ("syntax", "Units on a non-numeric variable", "UNITS is filled for a variable whose VARTYPE is STR or DATETIME.", "S1"),
+    "syntax.unit_not_recognised": ("syntax", "Unit not recognised", "UNITS is not a unit the explorer can read.", "S1"),
+    "syntax.missing_code_type": ("syntax", "Missing code not of VARTYPE", "A MISSING code of an INT or FLOAT variable is not a number of that type.", "S1"),
     "syntax.invalid_range_bound": ("syntax", "Invalid MIN or MAX", "MIN or MAX of a numeric or date variable is not a number or a date.", "S1"),
     "syntax.missing_required_field": ("syntax", "Required field missing", "The variable name, label or VARTYPE of a row is blank.", "S2"),
     "syntax.duplicate_variable": ("syntax", "Duplicate variable name", "The same VARIABLENAME appears on several rows.", "S3"),
@@ -76,6 +90,7 @@ ISSUE_TYPES: dict[str, tuple[str, str, str, Optional[str]]] = {
     "syntax.repeated_category_code": ("syntax", "Repeated category code", "One code is declared twice in the same categorical cell.", "S5"),
     "syntax.empty_category_label": ("syntax", "Empty category label", "A category has a code but no label.", "S5"),
     "syntax.impossible_range": ("syntax", "Impossible declared range", "MIN is above MAX, or the range goes below zero for a quantity that cannot, such as a concentration or a length.", "S6"),
+    "syntax.undeclared_sentinel": ("syntax", "Undeclared missing code in dictionary", "MISSING is empty, but a category or the MIN or MAX looks like a missing code.", "S7"),
     "syntax.missing_code_collision": ("syntax", "Missing code collides", "A declared missing code is also a category code, or lies inside MIN to MAX, so it cannot be told apart from a real value.", "S7"),
     "syntax.orphan_concept": ("syntax", "Orphan concept annotation", "Category, unit, visit or additional-context concepts on a row without the categories, unit, visit or variable concept they describe.", "S8"),
     "syntax.concept_count_mismatch": ("syntax", "Concept count mismatch", "Concept names, codes, OMOP ids and categories differ in number.", "S9"),
@@ -83,14 +98,15 @@ ISSUE_TYPES: dict[str, tuple[str, str, str, Optional[str]]] = {
     "concepts.code_id_mismatch": ("concepts", "Concept code and ID disagree", "The concept code and the OMOP id refer to different concepts, or the id does not exist.", "S10"),
     "concepts.wrong_vocabulary": ("concepts", "Wrong vocabulary", "A concept from a vocabulary not accepted for its field, such as a unit that is not UCUM.", "S11"),
     "concepts.wrong_domain": ("concepts", "Wrong domain", "A concept whose OMOP domain does not fit its field or the row's DOMAIN.", "S11"),
-    "concepts.deprecated": ("concepts", "Deprecated concept", "Athena marks the concept deprecated or replaced.", "S12"),
-    "concepts.non_standard": ("concepts", "Non-standard concept", "Athena marks the concept non-standard or a classification concept.", "S12"),
+    "concepts.non_standard": ("concepts", "Non-standard concept", "The concept maps to a standard concept in OMOP, which should be used instead.", "S12"),
     "concepts.name_mismatch": ("concepts", "Concept name mismatch", "The concept name differs from the vocabulary's name and synonyms.", "S13"),
     "concepts.vartype_implausible": ("concepts", "VARTYPE implausible for concept", "VARTYPE conflicts with the LOINC scale of the variable concept.", "S14"),
     "concepts.unit_implausible": ("concepts", "Unit implausible for concept", "The unit's dimension conflicts with the LOINC property of the variable concept.", "S14"),
+    "concepts.not_in_vocabulary": ("concepts", "Concept not in local vocabulary", "The OMOP id is not in the local OMOP vocabulary, so the concept could not be checked.", None),
+    "concepts.custom_concept": ("concepts", "Custom ICARE concept", "A code of the project's own ICARE vocabulary, which no standard vocabulary can verify.", None),
     "concepts.structure": ("concepts", "Dictionary structure", "The concept check could not read the dictionary's columns.", None),
     "concepts.other": ("concepts", "Other concept issue", "A concept problem of another kind.", None),
-    "concepts.check_failed": ("concepts", "Check incomplete", "The concept check stopped with an error, or Athena could not be reached for some concepts.", None),
+    "concepts.check_failed": ("concepts", "Check incomplete", "The concept check stopped with an error for this cohort.", None),
     "integrity.variable_not_in_data": ("integrity", "Variable not in data", "A dictionary variable with no matching column in the data.", "I1"),
     "integrity.column_not_in_dictionary": ("integrity", "Column not in dictionary", "A data column with no dictionary entry.", "I2"),
     "integrity.type_contradicted": ("integrity", "Type contradicted", "The values of a variable are not of its VARTYPE, such as numbers in a DATETIME variable.", "I3"),
@@ -99,6 +115,17 @@ ISSUE_TYPES: dict[str, tuple[str, str, str, Optional[str]]] = {
     "integrity.duplicate_rows": ("integrity", "Duplicate records", "Rows that are exact copies of an earlier row.", "I5"),
     "integrity.duplicate_ids": ("integrity", "Duplicate participant IDs", "A few participants appear on more than one row where each should have one.", "I5"),
     "integrity.record_structure": ("integrity", "Record structure", "Rows per participant do not fit the layout the dictionary describes.", "I6"),
+    "completeness.high_missingness": ("completeness", "Missing values", "Half or more of a variable's rows are empty or hold a missing code.", "C1"),
+    "completeness.count_mismatch": ("completeness", "Count vs dictionary", "The non-missing or missing count in the data differs from the dictionary's COUNT or NA.", "C2"),
+    "completeness.count_total_inconsistent": ("completeness", "COUNT + NA inconsistent", "COUNT + NA on a row differs from the number of records.", "C2"),
+    "completeness.empty_where_code_expected": ("completeness", "Uncertain missingness", "Cells are empty although the variable declares a missing code.", "C3"),
+    "plausibility.undeclared_category_value": ("plausibility", "Undeclared category value", "A value in the data matches no declared category, label or missing code.", "P1"),
+    "plausibility.outside_declared_range": ("plausibility", "Outside declared range", "Values in the data lie outside the dictionary's MIN to MAX.", "P4"),
+    "plausibility.impossible_date": ("plausibility", "Impossible date", "A date in the data lies in the future or before 1900.", "P5"),
+    "plausibility.unit_scale_mismatch": ("plausibility", "Unit-scale mismatch", "A variable's median is many times that of the same concept in the other cohorts.", "P8"),
+    "mapping.mapped_variable_missing": ("mapping", "Mapped variable unresolved", "A mapping names a variable that is no longer in the dictionary.", "M1"),
+    "mapping.stale_mapping": ("mapping", "Stale mapping", "A mapping was made from an older dictionary: the variable's type, unit or categories changed since.", "M2"),
+    "mapping.mapped_category_unused": ("mapping", "Mapping never used", "A mapping maps categories never observed in the data.", "M4"),
     "values.undeclared_missing_code": ("values", "Undeclared missing code", "A value shaped like a missing code (999, -1) that the dictionary does not declare.", None),
     "values.negative_minimum": ("values", "Negative minimum", "A negative value in a column that is otherwise positive.", None),
     "values.extreme_outlier": ("values", "Extreme outlier", "A value far beyond the rest of its column.", None),
@@ -131,14 +158,30 @@ EXAMPLES: dict[str, str] = {
     "concepts.code_id_mismatch": "Code 'loinc:2160-0' (creatinine) with OMOP id 3004249 (systolic blood pressure).",
     "concepts.wrong_vocabulary": "A unit coded 'loinc:2345-7'; a variable coded with a UCUM unit.",
     "concepts.wrong_domain": "The dictionary declares a heart failure concept to be in domain \"Observation\". Correct domain: \"Condition\".",
-    "concepts.deprecated": "A SNOMED code that Athena marks deprecated or replaced by another.",
-    "concepts.non_standard": "An ICD-10 code or an ATC class where OMOP expects a standard SNOMED or RxNorm concept.",
+    "concepts.non_standard": "An ICD-10 code that maps to a standard SNOMED concept, which should be used instead.",
+    "concepts.not_in_vocabulary": "An OMOP id that is deprecated, or from a vocabulary that is not loaded.",
+    "concepts.custom_concept": "A visit coded 'icare:visit-3', which no standard vocabulary defines.",
+    "syntax.units_on_non_numeric": "UNITS 'mg/dL' on a variable whose VARTYPE is STR.",
+    "syntax.unit_not_recognised": "UNITS 'milligrams per decilitre' instead of 'mg/dL'.",
+    "syntax.missing_code_type": "MISSING 'ND' on an INT variable.",
+    "syntax.undeclared_sentinel": "Category '9=unknown', or MAX 9999, with MISSING empty.",
+    "completeness.high_missingness": "A follow-up variable with 70% of its rows empty.",
+    "completeness.count_mismatch": "COUNT 600 in the dictionary, 552 non-missing values in the data.",
+    "completeness.count_total_inconsistent": "COUNT + NA is 600 on one row and 622 on the others.",
+    "completeness.empty_where_code_expected": "MISSING 9999 declared, yet 40 cells are empty.",
+    "plausibility.undeclared_category_value": "Categories '0=no|1=yes', and the data also holds 2.",
+    "plausibility.outside_declared_range": "MAX 200 in the dictionary, a value of 255 in the data.",
+    "plausibility.impossible_date": "A visit date in 2031.",
+    "plausibility.unit_scale_mismatch": "Glucose with a median of 5.6 here and 101 in the other cohorts: mmol/L against mg/dL.",
+    "mapping.mapped_variable_missing": "A mapping of 'bmi_v12', which the dictionary no longer lists.",
+    "mapping.stale_mapping": "Mapped when UNITS was mg/dL; the dictionary now says mmol/L.",
+    "mapping.mapped_category_unused": "A mapping of category 3, which never occurs in the data.",
     "concepts.name_mismatch": "The dictionary associates loinc:2345-7 with the name 'Blood sugar'; LOINC associates it with 'Glucose [Mass/volume] in Serum or Plasma'.",
     "concepts.vartype_implausible": "A quantitative LOINC test declared STR; a nominal one declared FLOAT.",
     "concepts.unit_implausible": "A LOINC mass concentration ([Mass/volume]) with UNITS 'mmol/L'.",
     "concepts.structure": "A DOMAIN value the concept check does not accept, or columns it cannot find.",
     "concepts.other": "A concept message that fits none of the types above.",
-    "concepts.check_failed": "Athena could not be reached for some concepts, so they went unchecked.",
+    "concepts.check_failed": "The concept check stopped part-way with an error.",
     "integrity.variable_not_in_data": "The dictionary lists 'bmi_v12', but the data has no such column.",
     "integrity.column_not_in_dictionary": "The data has a column 'bmi_v12' that the dictionary does not list.",
     "integrity.type_contradicted": "VARTYPE DATETIME, but the column holds plain numbers such as 1998.",
@@ -160,7 +203,6 @@ EXAMPLES: dict[str, str] = {
 TYPE_LEVELS: dict[str, str] = {
     **{k: "high" for k in ISSUE_TYPES if k.startswith("syntax.")},
     "concepts.code_id_mismatch": "high",
-    "concepts.deprecated": "high",
     "concepts.structure": "high",
     "concepts.wrong_vocabulary": "moderate",
     "concepts.wrong_domain": "moderate",
@@ -170,6 +212,19 @@ TYPE_LEVELS: dict[str, str] = {
     "concepts.other": "moderate",
     "concepts.name_mismatch": "low",
     "concepts.check_failed": "low",
+    "concepts.not_in_vocabulary": "low",
+    "concepts.custom_concept": "low",
+    "completeness.high_missingness": "low",
+    "completeness.count_mismatch": "low",
+    "completeness.count_total_inconsistent": "low",
+    "completeness.empty_where_code_expected": "low",
+    "plausibility.undeclared_category_value": "moderate",
+    "plausibility.outside_declared_range": "moderate",
+    "plausibility.impossible_date": "high",
+    "plausibility.unit_scale_mismatch": "high",
+    "mapping.mapped_variable_missing": "high",
+    "mapping.stale_mapping": "moderate",
+    "mapping.mapped_category_unused": "low",
     "integrity.duplicate_rows": "high",
     "integrity.duplicate_ids": "high",
     "integrity.variable_not_in_data": "moderate",
@@ -178,8 +233,19 @@ TYPE_LEVELS: dict[str, str] = {
     "integrity.mixed_formats": "moderate",
     "integrity.record_structure": "moderate",
     "integrity.unreadable_values": "low",
+    # Dictionary checks the upload does not make: not "high" like the syntax
+    # issues that block an upload.
+    "syntax.units_on_non_numeric": "low",
+    "syntax.unit_not_recognised": "low",
+    "syntax.missing_code_type": "moderate",
+    "syntax.undeclared_sentinel": "moderate",
 }
 LEVEL_RANK = {"high": 0, "moderate": 1, "low": 2}
+
+# Dictionary problems found on the dashboard only (dq_extended), not by the
+# upload validation, so they do not block an upload.
+NON_BLOCKING_TYPES = {"syntax.units_on_non_numeric", "syntax.unit_not_recognised",
+                      "syntax.missing_code_type", "syntax.undeclared_sentinel"}
 
 # Shown on the page only when a cohort has some: catch-alls and problems with
 # the check itself rather than kinds of issue.
@@ -200,6 +266,8 @@ def _check_status(cohorts: list[str], syntax_report: dict[str, Any],
     zero means nothing only when the type was checked."""
     has_dictionary = {c["cohort_id"]: c["status"] in ("ok", "errors")
                       for c in syntax_report.get("cohorts", [])}
+    with _extended_lock:
+        mapped_cohorts = set(_extended_cache.get("mapped") or set())
     facts = _profiling_facts()
     out: dict[str, dict[str, Any]] = {}
     for cohort in cohorts:
@@ -220,7 +288,12 @@ def _check_status(cohorts: list[str], syntax_report: dict[str, Any],
                 else:
                     note = f"checked {_day_first(concept['checked_at'])}" + (
                         "; the dictionary changed since" if concept.get("stale") else "")
-            elif category in ("integrity", "values"):
+            elif category == "mapping":
+                if not mapped_cohorts or cohort not in mapped_cohorts:
+                    checked, note = False, "no cross-study mapping file involves this cohort"
+                else:
+                    note = "against the newest mapping file of each pair"
+            elif category in ("integrity", "values", "completeness", "plausibility"):
                 if not f:
                     checked, note = False, "the cohort has no variable profiling yet"
                 elif key == "integrity.column_not_in_dictionary" and not f.get("c1_lists"):
@@ -493,13 +566,6 @@ def _check_cohort_concepts(cohort_id: str) -> dict[str, Any]:
             if issue["type"] == "concepts.code_id_mismatch" and (issue["variable"], issue.get("field")) in reported:
                 continue  # the validator already named this disagreement
             record["issues"].append(issue)
-        if semantics["athena_failed"]:
-            record["issues"].append({
-                "type": "concepts.check_failed", "variable": None, "row": None,
-                "message": f"Athena could not be reached for {semantics['athena_failed']} of "
-                           f"{semantics['concepts_checked']} concepts, so whether they are standard and "
-                           f"valid (S12) was not checked, and ids missing from the local OMOP graph "
-                           f"were not confirmed (S10). Run the check again later."})
         return record
     except Exception as e:
         logger.warning("concept check failed for %s: %s", cohort_id, e)
@@ -656,6 +722,9 @@ def _integrity_issues_for(cohort: str, path: str, version: str,
     # added them on; an older profiling has no "integrity" block).
     measures = raw.get("integrity") if version == "v2" and isinstance(raw.get("integrity"), dict) else None
     if facts is not None:
+        from src.dq_extended import observed_categories
+        facts["observed"] = {str(k).strip().lower(): observed_categories(e, version)
+                             for k, e in entries.items() if isinstance(e, dict)}
         facts.update({
             "version": version,
             "profiled_at": profiled_at.isoformat(timespec="seconds"),
@@ -665,6 +734,13 @@ def _integrity_issues_for(cohort: str, path: str, version: str,
         })
     if measures:
         issues += _measured_integrity_issues(cohort, measures, dictionary_path, when, stale)
+
+    # C1 to C3, P1, P4, P5: the profiling against the cohort's dictionary.
+    from src.dq_extended import profile_issues
+    try:
+        issues += profile_issues(cohort, entries, version, _dictionary_index(cohort), when, stale)
+    except Exception as e:
+        logger.warning("completeness and plausibility checks failed for %s: %s", cohort, e)
 
     # I3: the profiled kind of each variable against its VARTYPE.
     for name, entry in entries.items():
@@ -959,6 +1035,49 @@ def get_data_quality_issues(user: Any = Depends(get_current_user)) -> dict[str, 
     return payload
 
 
+_extended_lock = threading.Lock()
+_extended_cache: dict[str, Any] = {"signature": None, "issues": None, "mapped": set()}
+
+
+def _extended_issues(cohorts: list[str]) -> list[dict[str, Any]]:
+    """S1 additions and S7 (dictionary only), P8 (across cohorts) and M1, M2,
+    M4 (mapping files), cached until a dictionary, profiling or mapping file changes."""
+    from CohortVarLinker.src.config import settings as linker_settings
+    from src import dq_extended
+    from src.suspect_values import _all_rows, _profiling_files, _signature
+    try:
+        mapping_sig = "|".join(f"{n}:{os.path.getmtime(os.path.join(linker_settings.output_dir, n))}"
+                               for n in sorted(os.listdir(linker_settings.output_dir)) if n.endswith(".csv"))
+    except OSError:
+        mapping_sig = ""
+    signature = f"{_dictionary_signature()}#{_signature(_profiling_files())}#{mapping_sig}"
+    with _extended_lock:
+        if _extended_cache["signature"] == signature and _extended_cache["issues"] is not None:
+            return [dict(i) for i in _extended_cache["issues"]]
+    dictionaries = {c: _dictionary_index(c) for c in cohorts}
+    issues: list[dict[str, Any]] = []
+    for cohort, index in dictionaries.items():
+        if index:
+            try:
+                issues += dq_extended.dictionary_issues(cohort, index)
+            except Exception as e:
+                logger.warning("dictionary checks failed for %s: %s", cohort, e)
+    try:
+        issues += dq_extended.unit_scale_issues(_all_rows()["rows"])
+    except Exception as e:
+        logger.warning("unit-scale check failed: %s", e)
+    observed = {c: f.get("observed") or {} for c, f in _profiling_facts().items()}
+    mapped: set[str] = set()
+    try:
+        mapping, mapped = dq_extended.mapping_issues(cohorts, dictionaries, observed)
+        issues += mapping
+    except Exception as e:
+        logger.warning("mapping checks failed: %s", e)
+    with _extended_lock:
+        _extended_cache.update(signature=signature, issues=issues, mapped=mapped)
+    return [dict(i) for i in issues]
+
+
 def _collect_all() -> dict[str, Any]:
     """The dashboard's whole payload, for every cohort. No access check: the
     endpoints that call it decide what the user may see."""
@@ -972,6 +1091,7 @@ def _collect_all() -> dict[str, Any]:
     issues += _integrity_issues()
     value_issues, values_read_at = _value_issues()
     issues += value_issues
+    issues += _extended_issues(cohorts)
     _attach_variable_details(issues)
     # Label, standard concept name and visit from the dictionary itself, which
     # holds them for every cohort whatever the state of the cache.
@@ -1011,7 +1131,7 @@ def _collect_all() -> dict[str, Any]:
             issue["level"] = TYPE_LEVELS.get(issue["type"], "moderate")
             issue["level_rank"] = LEVEL_RANK[issue["level"]]
         # A dictionary syntax issue is one the upload validation rejects.
-        issue["blocks_upload"] = category == "syntax"
+        issue["blocks_upload"] = category == "syntax" and issue["type"] not in NON_BLOCKING_TYPES
     issues.sort(key=lambda i: (order[i["type"]], i["level_rank"] if i["level_rank"] is not None else 0,
                                i["cohort"], (i.get("variable") or "").lower(), i.get("row") or 0))
 
