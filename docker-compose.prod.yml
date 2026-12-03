@@ -15,6 +15,15 @@ services:
       - ./documents_store:/app/documents_store 
       - ./data:/data
       - ./backend/CohortVarLinker/data:/app/CohortVarLinker/data
+    # Memory caps on a shared host (503 GiB, about 250 GiB used by other
+    # services). A cap covers the whole container: here all 8 uvicorn workers
+    # together, each of which loads its own OMOP graph and embedding model when
+    # it runs a mapping (3-6 GiB per busy worker). Past it, the kernel kills a
+    # process in this container only, and uvicorn starts a new worker.
+    deploy:
+      resources:
+        limits:
+          memory: 64G
 
   frontend:
     extends:
@@ -28,6 +37,10 @@ services:
       VIRTUAL_HOST: explorer.icare4cvd.eu
       LETSENCRYPT_HOST: explorer.icare4cvd.eu
       VIRTUAL_PORT: 3000
+    deploy:
+      resources:
+        limits:
+          memory: 2G
 
   db:
     restart: unless-stopped
@@ -36,10 +49,12 @@ services:
       service: db
     ports:
       - "7878:7878"
+    # The triplestore's memory grows with the data it holds (graphs, cohorts),
+    # not with the number of mappings; its loss takes the explorer's data away.
     deploy:
       resources:
         limits:
-          memory: 4G
+          memory: 16G
           cpus: '2.0'
         reservations:
           memory: 2G
@@ -58,6 +73,10 @@ services:
       - "6333:6333"
     volumes:
       - qdrant_data:/qdrant/storage
+    deploy:
+      resources:
+        limits:
+          memory: 16G
 
 volumes:
   qdrant_data:
