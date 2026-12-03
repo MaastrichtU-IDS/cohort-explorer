@@ -8,9 +8,9 @@ from .data_model import MappingRelation
 # LOINC_REQUIRED_AXES = ['component', 'system', 'time_aspect']
 # LOINC_IGNORABLE_AXES = ['property', 'method', 'scale_type', 'specimen']
 LOINC_REQUIRED_AXES = ["component", "time_aspect"]
-LOINC_DECISIVE_AXES = ["property"]
+LOINC_DECISIVE_AXES = ["property","scale_type"]
 LOINC_CONTEXT_AXES = ["system", "specimen"]
-LOINC_IGNORABLE_AXES = ["method", "scale_type"]
+LOINC_IGNORABLE_AXES = ["method"]
 CASE_SENSITIVE_CODE_VOCABS = frozenset({'ucum'})
 
 VOCAB_ALIASES = {
@@ -77,7 +77,11 @@ def _compatible_loinc_property(src_prop: str, tgt_prop: str) -> bool:
         "molar concentration",
     )
 
-    return any(x in s for x in concentration_terms) and any(x in t for x in concentration_terms)
+    if any(x in s for x in concentration_terms) and any(x in t for x in concentration_terms):
+        return True
+
+    fraction_terms = ("decimal number fraction", "number fraction")
+    return s in fraction_terms and t in fraction_terms
 
 
 class OmopGraphNX:
@@ -930,7 +934,10 @@ class OmopGraphNX:
         # print(f"c1= {c1}")
         c2 = {c: c[:-2] for c in actual if c.endswith('_2')}
         # print(f"c2= {c2}")
-        all_df = pd.concat([df_e, loinc_df], ignore_index=True)
+        # "node only" rows declare a concept without any relationship (e.g. an
+        # iCARE4CVD custom code with no ancestor): it gets a node, never an edge.
+        node_df = df[df['relationship_id'] == 'node only']
+        all_df = pd.concat([df_e, loinc_df, node_df], ignore_index=True)
         fm = pd.concat([
             all_df[list[str](c1)].rename(columns=c1),
             all_df[list(c2)].rename(columns=c2),
@@ -1422,29 +1429,28 @@ def run_pair_tests(omop_nx):
             print(f"equv({src}): {sorted(eq_src)[:8]}{'...' if len(eq_src) > 8 else ''}")
         else:
             passed += 1
-
     print(f"\n  Pair tests: {passed} passed, {failed} failed, {passed + failed} total")
     return failed == 0
     
-if __name__ == "__main__":
-    start_time = time.time()
-    csv_path = "/Users/komalgilani/phd_projects/CohortVarLinker/data/concept_relationship_enriched.csv"
-    omop_nx = OmopGraphNX(csv_path, output_file='graph_nx.pkl.gz')
-    run_pair_tests(omop_nx)
-    p = omop_nx.explain_path(970250, 21601517, max_depth=4)
+# if __name__ == "__main__":
+#     start_time = time.time()
+#     csv_path = "/Users/komalgilani/phd_projects/CohortVarLinker/data/concept_relationship_enriched.csv"
+#     omop_nx = OmopGraphNX(csv_path, output_file='graph_nx.pkl.gz')
+#     run_pair_tests(omop_nx)
+#     p = omop_nx.explain_path(970250, 21601517, max_depth=4)
 
-    p = omop_nx.explain_path(3030354, 45876002, max_depth=4)
+#     p = omop_nx.explain_path(3030354, 45876002, max_depth=4)
 
-    print(p['explanation'])
-    for u, v, rel in p['edges']:
-        print(f"  {u} ({omop_nx.get_node_attr(u,'name')}, {omop_nx.get_node_attr(u,'vocabulary')}) "
-            f"--{rel}--> "
-            f"{v} ({omop_nx.get_node_attr(v,'name')}, {omop_nx.get_node_attr(v,'vocabulary')})")
-    # 970250,21601517, 
-#     print(p['path'])        # [(21600961, name, vocab), (X, name, vocab), (3655005, name, vocab)]
-#     print(omop_nx.get_edge_rels(p['path'][1][0], 3655005))   # every relation stored on X→365500
+#     print(p['explanation'])
+#     for u, v, rel in p['edges']:
+#         print(f"  {u} ({omop_nx.get_node_attr(u,'name')}, {omop_nx.get_node_attr(u,'vocabulary')}) "
+#             f"--{rel}--> "
+#             f"{v} ({omop_nx.get_node_attr(v,'name')}, {omop_nx.get_node_attr(v,'vocabulary')})")
+#     # 970250,21601517, 
+# #     print(p['path'])        # [(21600961, name, vocab), (X, name, vocab), (3655005, name, vocab)]
+# #     print(omop_nx.get_edge_rels(p['path'][1][0], 3655005))   # every relation stored on X→365500
 
-#     eq = omop_nx._equiv_closure(778939)
-#     print(eq)
+# #     eq = omop_nx._equiv_closure(778939)
+# #     print(eq)
    
 

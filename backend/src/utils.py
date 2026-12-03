@@ -247,7 +247,7 @@ def get_cohorts_metadata_query() -> str:
     Use get_studies_metadata_query() and get_variables_metadata_query() instead.
     This function is kept for backwards compatibility but may be removed in future versions."""
     query = """
-PREFIX cmeo: <http://purl.obolibrary.org/obo/CMEO_>
+PREFIX cmeo: <https://w3id.org/CMEO/>
 PREFIX obi: <http://purl.obolibrary.org/obo/obi.owl/>
 PREFIX bfo: <http://purl.obolibrary.org/obo/bfo.owl/>
 PREFIX ro: <http://purl.obolibrary.org/obo/ro.owl/>
@@ -538,25 +538,25 @@ def get_studies_metadata_query() -> str:
     return query
 
 
-def get_cohorts_metadata_query() -> str:
-    """Get SPARQL query for retrieving cohort metadata from studies_metadata graph (Query 1).
+# def get_cohorts_metadata_query() -> str:
+#     """Get SPARQL query for retrieving cohort metadata from studies_metadata graph (Query 1).
     
-    The query is extracted from the first query in the file (lines 1-293).
-    Note: Line numbers are 1-indexed in the file, but 0-indexed in the list.
-    """
-    import os
-    query_file = os.path.join(os.path.dirname(__file__), '..', 'CohortVarLinker', 'queries', 'sparql_queries.txt')
+#     The query is extracted from the first query in the file (lines 1-293).
+#     Note: Line numbers are 1-indexed in the file, but 0-indexed in the list.
+#     """
+#     import os
+#     query_file = os.path.join(os.path.dirname(__file__), '..', 'CohortVarLinker', 'queries', 'sparql_queries.txt')
     
-    with open(query_file, 'r') as f:
-        lines = f.readlines()
+#     with open(query_file, 'r') as f:
+#         lines = f.readlines()
     
-    # Extract Query 1 (cohort metadata from studies_metadata graph)
-    # Line 1 (index 0): comment "# Query to Retrieve Studies Metadata"
-    # Line 2 (index 1): first PREFIX
-    # Line 293 (index 292): GROUP BY ?study ?cohortId ?study_type (last line of Query 1)
-    # Skip the comment line, start from first PREFIX
-    query = ''.join(lines[1:293]).strip()
-    return query
+#     # Extract Query 1 (cohort metadata from studies_metadata graph)
+#     # Line 1 (index 0): comment "# Query to Retrieve Studies Metadata"
+#     # Line 2 (index 1): first PREFIX
+#     # Line 293 (index 292): GROUP BY ?study ?cohortId ?study_type (last line of Query 1)
+#     # Skip the comment line, start from first PREFIX
+#     query = ''.join(lines[1:293]).strip()
+#     return query
 
 
 def get_variables_metadata_query() -> str:
