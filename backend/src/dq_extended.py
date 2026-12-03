@@ -161,6 +161,14 @@ def dictionary_issues(cohort: str, index: dict[str, Any]) -> list[dict[str, Any]
 HIGH_MISSINGNESS = 0.5
 # Relative difference from which a count and the dictionary's COUNT or NA disagree.
 COUNT_TOLERANCE = 0.05
+# C2, per variable: a difference counts only past both of these, so rounding,
+# a few records added or dropped between data freezes, are not reported.
+COUNT_MISMATCH_SHARE = 0.10
+COUNT_MISMATCH_MIN = 5
+# C2, per cohort: when more than this share of the variables with a COUNT or NA
+# disagree with the data, the columns evidently describe something else (another
+# data freeze, another counting rule); one cohort-level finding replaces them.
+COUNT_SYSTEMATIC_SHARE = 0.5
 # Margin for comparing observed and declared bounds (single-precision cells).
 RANGE_TOLERANCE = 0.01
 
@@ -244,11 +252,21 @@ def profile_issues(cohort: str, entries: dict[str, Any], version: str, index: Op
     # The number of records: the row count most variables agree on (a few
     # older profilings count some cells twice).
     row_counts = [c["rows"] for c in (_profile_counts(e, version) for e in entries.values() if isinstance(e, dict)) if c["rows"]]
+    count_compared = 0
+    count_findings: list[tuple[str, Optional[int], str]] = []
     n_records: Optional[int] = int(pd.Series(row_counts).mode().iloc[0]) if row_counts else None
     for name, entry in entries.items():
         if not isinstance(entry, dict):
             continue
         counts = _profile_counts(entry, version)
+        # The older profiling counts the empty cells of a categorical variable
+        # among its observations (as a "<na>" category), so its counts add up
+        # to more than the records: the non-missing count is then the records
+        # less the empty and coded-missing cells.
+        if (version != "v2" and n_records and counts["valid"] is not None and counts["rows"]
+                and counts["rows"] > n_records):
+            counts = dict(counts, valid=max(n_records - (counts["empty"] or 0) - (counts["coded"] or 0), 0),
+                          rows=n_records)
         dict_entry = rows.get(str(name).strip().lower())
         norm = dict_entry["norm"] if dict_entry else {}
         row_no = dict_entry["row"] if dict_entry else None
@@ -265,16 +283,25 @@ def profile_issues(cohort: str, entries: dict[str, Any], version: str, index: Op
         if not dict_entry:
             continue
 
-        # C2: counts against the dictionary's COUNT and NA.
+        # C2: counts against the dictionary's COUNT and NA, one finding per
+        # variable, collected first: whether they are reported depends on how
+        # many of the cohort's variables disagree (below).
         declared_count, declared_na = _number(norm.get("COUNT")), _number(norm.get("NA"))
         observed_missing = (counts["empty"] or 0) + (counts["coded"] or 0) if counts["empty"] is not None else None
+        parts = []
+        compared = False
         for label, declared, observed in (("COUNT", declared_count, counts["valid"]), ("NA", declared_na, observed_missing)):
             if declared is None or observed is None:
                 continue
-            if abs(observed - declared) > max(declared, 1) * COUNT_TOLERANCE:
-                add("completeness.count_mismatch", name, row_no,
-                    f"The dictionary declares {label} {_fmt(declared)}; the data has {observed} "
-                    f"{'non-missing values' if label == 'COUNT' else 'missing values (empty or coded)'}")
+            compared = True
+            diff = abs(observed - declared)
+            if diff >= COUNT_MISMATCH_MIN and diff > max(declared, 1) * COUNT_MISMATCH_SHARE:
+                parts.append(f"{label} {_fmt(declared)} against {observed} "
+                             f"{'non-missing' if label == 'COUNT' else 'missing (empty or coded)'} in the data")
+        if compared:
+            count_compared += 1
+            if parts:
+                count_findings.append((name, row_no, "The dictionary declares " + "; ".join(parts)))
 
         # C3: empty cells although a missing code is declared.
         codes = _missing_codes(_blank(norm.get("MISSING")))
@@ -324,6 +351,18 @@ def profile_issues(cohort: str, entries: dict[str, Any], version: str, index: Op
                     add("plausibility.impossible_date", name, row_no, f"The {label} date, {value.strftime('%d.%m.%Y')}, is in the future")
                 if bound == "min" and value < date(1900, 1, 1):
                     add("plausibility.impossible_date", name, row_no, f"The {label} date, {value.strftime('%d.%m.%Y')}, is before 1900")
+
+    # C2, per variable or for the whole cohort.
+    if count_findings and len(count_findings) > count_compared * COUNT_SYSTEMATIC_SHARE:
+        out.append(_issue(cohort, "completeness.count_mismatch", None, None,
+                          f"COUNT or NA disagrees with the data for {len(count_findings)} of the {count_compared} "
+                          f"variables that declare them (by more than {COUNT_MISMATCH_SHARE:.0%} and "
+                          f"{COUNT_MISMATCH_MIN} records). The columns likely describe another data freeze, or count "
+                          f"differently (for example zeros or missing codes as NA); the variables are not listed "
+                          f"one by one (profiling of {when})", stale=stale))
+    else:
+        for name, row_no, message in count_findings:
+            add("completeness.count_mismatch", name, row_no, message)
 
     # C2, dictionary-wide: COUNT + NA should be the number of records on every row.
     totals = []
