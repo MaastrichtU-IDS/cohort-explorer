@@ -34,7 +34,7 @@ dependencies = [
     "pyarrow",
     "openpyxl",
     "fastapi",
-    "uvicorn",
+    "uvicorn>=0.37,<0.38",  # 0.37 is the first with --timeout-worker-healthcheck (Dockerfile)
     "python-multipart",
     "python-jose[cryptography]",
     "pyyaml !=6.0.0,!=5.4.0,!=5.4.1", # https://github.com/yaml/pyyaml/issues/724
