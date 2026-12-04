@@ -78,8 +78,6 @@ _BRACKET_ALIASES = {
 _SYMBOL_ALIASES = {
     "u": "U",                # pint's "u" is the dalton; in a clinical unit it is the enzyme unit
     "mo": "month",           # UCUM mean Julian month; pint has no 'mo'
-    "h":"hour",
-    "d":"day",
     "wk": "week",            # UCUM week; pint has no 'wk'
     "deg": "angle_degree",   # pint angles are dimensionless and would scale to %
     "degree": "angle_degree",

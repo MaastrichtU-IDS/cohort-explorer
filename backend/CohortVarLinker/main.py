@@ -107,11 +107,11 @@ def clear_all_caches() -> None:
 
 
 def study_family(study: str) -> list[str]:
-    """Every study reachable from `study` through obi:has_member, itself first.
+    """Every study reachable from `study` through design parthood (has part / part of), itself first.
 
     get_member_studies() already looks both ways, so the family is the same set
     whichever member is named. The walk is a closure rather than a single hop so
-    a chain (A has_member B has_member C) still collapses to one family.
+    a chain (A has part B has part C) still collapses to one family.
     """
     family, queue = [study], [study]
     while queue:
