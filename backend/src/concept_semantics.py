@@ -273,6 +273,40 @@ def _codes_agree(given_vocab: str, given_code: str, vocab: str, code: str) -> bo
     return given_code.lower() == code.lower()
 
 
+# S11: the shape a code has in its vocabulary, for a code the local graph does
+# not hold (so its prefix cannot be checked against a record). SNOMED codes are
+# digits only; LOINC codes are digits with a check digit, or a part (LP), answer
+# (LA) or group (LG) code.
+_LOINC_SHAPE = re.compile(r"^(?:L[APGL])?\d+-\d$", re.I)
+_SNOMED_SHAPE = re.compile(r"^\d+$")
+
+
+def _shape_vocabulary(code: str) -> Optional[str]:
+    """The vocabulary a code's shape points to, when it is unmistakable."""
+    if _LOINC_SHAPE.match(code):
+        return "LOINC part" if code[:2].upper() == "LP" else "LOINC answer" if code[:2].upper() == "LA" else "LOINC"
+    return None
+
+
+def _codes_by_any_vocabulary(g: Any, codes: set[str]) -> dict[str, list[tuple[str, int]]]:
+    """For each of these codes (lower-cased), the vocabularies the local graph
+    holds it in, with the concept's OMOP id."""
+    index = g.graph.graph.get("code_index") or {}
+    out: dict[str, list[tuple[str, int]]] = {}
+    if not codes:
+        return out
+    for (vocab, code), cid in index.items():
+        key = str(code).lower()
+        if key in codes:
+            out.setdefault(key, []).append((str(vocab), int(cid)))
+    return out
+
+
+def _graph_vocab_name(g: Any, cid: int, fallback: str) -> str:
+    rec = _graph_record(g, cid)
+    return (rec or {}).get("vocabulary") or fallback
+
+
 def _describe(a: dict[str, Any]) -> str:
     bits = [a["code"]] + ([f"OMOP {a['omop_id']}"] if a["omop_id"] is not None else [])
     name = f" '{a['name']}'" if a["name"] else ""
@@ -320,6 +354,9 @@ def check_dictionary(dict_path: str) -> dict[str, Any]:
         rows.append((int(i) + 2, row, anns))  # +2: header line, 1-based like the syntax check
 
     issues: list[dict[str, Any]] = []
+    # Annotations already reported under S10 or as a wrong prefix, by (row, field, code, id).
+    flagged: set[tuple[int, str, str, Optional[int]]] = set()
+    by_code = _codes_by_any_vocabulary(g, {a["bare_code"].lower() for _, _, anns in rows for a in anns if a["bare_code"]})
 
     # The project's own codes: reported, since no standard vocabulary can vouch for them.
     for row_no, row, a in custom:
@@ -333,6 +370,47 @@ def check_dictionary(dict_path: str) -> dict[str, Any]:
         for a in anns:
             rec = a["graph"]
             concept = _concept_phrase(a)
+
+            # S10: the OMOP id written as the concept code (or the two swapped).
+            if a["omop_id"] is not None and a["bare_code"] == str(a["omop_id"]):
+                held = (f" In the local OMOP vocabulary, OMOP id {a['omop_id']} is '{rec['name']}' with code "
+                        f"{rec['vocabulary']}:{rec['code']}." if rec else "")
+                issues.append({"type": "concepts.code_id_mismatch", "variable": variable, "row": row_no,
+                               "field": a["field"],
+                               "message": (f"The dictionary gives {concept}: the concept code is the OMOP id, so the "
+                                           f"code and the OMOP id are swapped or the id was copied into the code.{held}")})
+                flagged.add((row_no, a["field"], a["code"], a["omop_id"]))
+                continue
+
+            # S11: the prefix names a vocabulary that does not hold the code,
+            # while another one does (snomed:LP56835-9 is a LOINC part code).
+            wrong_prefix = False
+            if a["vocab"] and a["bare_code"]:
+                held_in = by_code.get(a["bare_code"].lower(), [])
+                if held_in and not any(_vocab_agrees(a["vocab"], v) for v, _ in held_in):
+                    vocab_name, cid = held_in[0]
+                    vocab_name = _graph_vocab_name(g, cid, vocab_name)
+                    if vocab_name.upper() == "LOINC":
+                        vocab_name = _shape_vocabulary(a["bare_code"]) or vocab_name
+                    wrong_prefix = True
+                elif not held_in:
+                    shape = _shape_vocabulary(a["bare_code"])
+                    if a["vocab"] == "SNOMED" and not _SNOMED_SHAPE.match(a["bare_code"]):
+                        vocab_name, cid, wrong_prefix = shape, None, True
+                    elif a["vocab"] == "LOINC" and not _LOINC_SHAPE.match(a["bare_code"]) and _SNOMED_SHAPE.match(a["bare_code"]):
+                        vocab_name, cid, wrong_prefix = "SNOMED", None, True
+                if wrong_prefix:
+                    given = _VOCAB_NAMES.get(a["vocab"], a["vocab"])
+                    if vocab_name:
+                        known = f" (OMOP {cid})" if cid is not None else ""
+                        text = (f"The dictionary gives {concept} with the prefix {a['vocab'].lower()}, but "
+                                f"{a['bare_code']} is a {vocab_name} code{known}, not a {given} code.")
+                    else:
+                        text = (f"The dictionary gives {concept} with the prefix {a['vocab'].lower()}, but "
+                                f"{a['bare_code']} is not a {given} code ({given} codes are digits only).")
+                    issues.append({"type": "concepts.wrong_vocabulary", "variable": variable, "row": row_no,
+                                   "field": a["field"], "message": text})
+                    flagged.add((row_no, a["field"], a["code"], a["omop_id"]))
 
             # S11: vocabulary for the field, from the prefix alone.
             if a["vocab"]:
@@ -359,7 +437,9 @@ def check_dictionary(dict_path: str) -> dict[str, Any]:
                 continue
             # S10: the code and the OMOP id must name the same concept: the
             # graph's record of the id has the dictionary's vocabulary and code.
-            if not _codes_agree(a["vocab"], a["bare_code"], rec["vocabulary"], rec["code"]):
+            if wrong_prefix and a["bare_code"].lower() == rec["code"].lower():
+                pass  # the right concept under the wrong prefix: reported above
+            elif not _codes_agree(a["vocab"], a["bare_code"], rec["vocabulary"], rec["code"]):
                 held = f"{rec['vocabulary']}:{rec['code']}"
                 if (_vocab_agrees(a["vocab"], rec["vocabulary"]) and a["bare_code"].lower() == rec["code"].lower()):
                     why = (f"the code differs from the vocabulary's {held} only in capitalization, which matters "
@@ -369,6 +449,7 @@ def check_dictionary(dict_path: str) -> dict[str, Any]:
                 issues.append({"type": "concepts.code_id_mismatch", "variable": variable, "row": row_no,
                                "field": a["field"],
                                "message": f"The dictionary gives {concept}, but {why}."})
+                flagged.add((row_no, a["field"], a["code"], a["omop_id"]))
                 continue  # whatever else is said about it would be about the wrong concept
 
             # S11: domain for the field. Plain wording: what the dictionary says,
@@ -439,4 +520,67 @@ def check_dictionary(dict_path: str) -> dict[str, Any]:
                         issues.append(_issue("concepts.unit_implausible", variable, row_no, a,
                                              f"LOINC measures {expected[1]}, which '{unit_text}' is not."))
 
+    issues.extend(_inconsistent_annotations(g, rows, flagged, by_code))
     return {"issues": issues, "concepts_checked": len(ids)}
+
+
+def _inconsistent_annotations(g: Any, rows: list[tuple[int, pd.Series, list[dict[str, Any]]]],
+                              flagged: set[tuple[int, str, str, Optional[int]]],
+                              held: dict[str, list[tuple[str, int]]]) -> list[dict[str, Any]]:
+    """S10 across the dictionary: one code given with different OMOP ids, or one
+    OMOP id with different codes. Where the local graph knows the code, only the
+    annotations with another id are reported; otherwise all of them, since the
+    dictionary cannot be right everywhere. Annotations already reported on their
+    own row are left out."""
+    entries = [(row_no, _cell(row, "VARIABLENAME") or None, a) for row_no, row, anns in rows for a in anns
+               if a["bare_code"] and a["omop_id"] is not None]
+    by_code: dict[tuple[str, str], list] = {}
+    by_id: dict[int, list] = {}
+    for e in entries:
+        a = e[2]
+        by_code.setdefault((a["vocab"], a["bare_code"].lower()), []).append(e)
+        by_id.setdefault(a["omop_id"], []).append(e)
+
+    def where(group: list, value_of) -> str:
+        parts = {}
+        for row_no, variable, a in group:
+            parts.setdefault(value_of(a), []).append(f"row {row_no}" + (f" ({variable})" if variable else ""))
+        return "; ".join(f"{value}: {', '.join(places[:5])}{' and more' if len(places) > 5 else ''}"
+                         for value, places in parts.items())
+
+    out = []
+    for (vocab, code), group in by_code.items():
+        if len({a["omop_id"] for _, _, a in group}) < 2:
+            continue
+        correct = next((cid for v, cid in held.get(code, []) if vocab and _vocab_agrees(vocab, v)), None)
+        written = group[0][2]["code"]
+        known = ""
+        if correct is not None:
+            rec = _graph_record(g, correct) or {}
+            known = f" In the local OMOP vocabulary, {written} is OMOP {correct} ('{rec.get('name', '')}')."
+        listing = where(group, lambda a: f"OMOP {a['omop_id']}")
+        for row_no, variable, a in group:
+            if correct is not None and a["omop_id"] == correct:
+                continue
+            if (row_no, a["field"], a["code"], a["omop_id"]) in flagged:
+                continue
+            out.append({"type": "concepts.code_id_mismatch", "variable": variable, "row": row_no, "field": a["field"],
+                        "message": (f"The dictionary gives {_concept_phrase(a)}, but gives the same code with other "
+                                    f"OMOP ids elsewhere ({listing}).{known}")})
+    for omop_id, group in by_id.items():
+        codes = {(a["vocab"], a["bare_code"].lower()) for _, _, a in group}
+        if len(codes) < 2:
+            continue
+        rec = _graph_record(g, omop_id)
+        listing = where(group, lambda a: a["code"])
+        known = (f" In the local OMOP vocabulary, OMOP {omop_id} is '{rec['name']}' with code "
+                 f"{rec['vocabulary']}:{rec['code']}." if rec else "")
+        for row_no, variable, a in group:
+            if rec and _codes_agree(a["vocab"], a["bare_code"], rec["vocabulary"], rec["code"]):
+                continue
+            if (row_no, a["field"], a["code"], a["omop_id"]) in flagged:
+                continue
+            out.append({"type": "concepts.code_id_mismatch", "variable": variable, "row": row_no, "field": a["field"],
+                        "message": (f"The dictionary gives {_concept_phrase(a)}, but gives the same OMOP id with "
+                                    f"other codes elsewhere ({listing}).{known}")})
+    return out

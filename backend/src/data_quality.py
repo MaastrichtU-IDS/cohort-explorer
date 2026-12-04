@@ -95,8 +95,8 @@ ISSUE_TYPES: dict[str, tuple[str, str, str, Optional[str]]] = {
     "syntax.orphan_concept": ("syntax", "Orphan concept annotation", "Category, unit, visit or additional-context concepts on a row without the categories, unit, visit or variable concept they describe.", "S8"),
     "syntax.concept_count_mismatch": ("syntax", "Concept count mismatch", "Concept names, codes, OMOP ids and categories differ in number.", "S9"),
     "syntax.other": ("syntax", "Other syntax issue", "A dictionary problem of another kind.", None),
-    "concepts.code_id_mismatch": ("concepts", "Concept code and ID disagree", "In the local OMOP vocabulary, the OMOP id is a concept of another vocabulary or with another code than the dictionary gives.", "S10"),
-    "concepts.wrong_vocabulary": ("concepts", "Wrong vocabulary", "A concept from a vocabulary not accepted for its field, such as a unit that is not UCUM.", "S11"),
+    "concepts.code_id_mismatch": ("concepts", "Concept code and ID disagree", "In the local OMOP vocabulary, the OMOP id is a concept of another vocabulary or with another code than the dictionary gives; or the OMOP id is written as the code; or one code is given with different OMOP ids (or one id with different codes) in different rows.", "S10"),
+    "concepts.wrong_vocabulary": ("concepts", "Wrong vocabulary", "A concept from a vocabulary not accepted for its field, such as a unit that is not UCUM; or a code written with the prefix of another vocabulary, such as snomed:LP56835-9 (a LOINC part code).", "S11"),
     "concepts.wrong_domain": ("concepts", "Wrong domain", "A concept whose OMOP domain does not fit its field or the row's DOMAIN.", "S11"),
     "concepts.non_standard": ("concepts", "Non-standard concept", "The concept maps to a standard concept in OMOP, which should be used instead.", "S12"),
     "concepts.name_mismatch": ("concepts", "Concept name mismatch", "The concept name differs from the vocabulary's name and synonyms.", "S13"),
@@ -560,7 +560,6 @@ def _additional_context_reason(raw: str) -> Optional[str]:
 
 def _check_cohort_concepts(cohort_id: str) -> dict[str, Any]:
     """Run the concept check on one cohort's current dictionary."""
-    from CohortVarLinker.validate_cde import validate_dictionary
     from src.upload import get_latest_datadictionary
 
     folder = os.path.join(settings.cohort_folder, cohort_id)
@@ -576,51 +575,65 @@ def _check_cohort_concepts(cohort_id: str) -> dict[str, Any]:
     out_csv = os.path.join(os.path.dirname(_concept_results_path()), f"_{cohort_id}_{os.getpid()}.csv")
     os.makedirs(os.path.dirname(out_csv), exist_ok=True)
     try:
-        verdict = validate_dictionary(path, out_csv)
-        result = pd.read_csv(out_csv) if os.path.exists(out_csv) else pd.DataFrame()
-        if verdict is None:
-            # The structure check failed before any concept was looked at; its
-            # CSV holds one row per problem with a status and a description.
-            record["status"] = "structure_failed"
-            for _, r in result.iterrows():
-                text = str(r.get("description") or "Structure check failed")
-                issue_type = "syntax.invalid_domain" if "column 'domain'" in text else "concepts.structure"
-                record["issues"].append({"type": issue_type, "variable": None, "row": None, "message": text})
-            return record
-        record["status"] = "passed" if verdict else "failed"
-        for _, r in result.iterrows():
-            if str(r.get("overall_status", "")).strip() != "FAIL":
-                continue
-            variable = str(r.get("variable name") or "").strip() or None
-            verdicts = [(field, label, str(r.get(reason_col) or ""))
-                        for field, label, status_col, reason_col in _CONCEPT_COMPONENTS
-                        if str(r.get(status_col, "")).strip() == "FAIL"]
-            ac = _additional_context_reason(str(r.get("additional_context_status", "")))
-            if ac:
-                verdicts.append(("additional_context", "Additional context concept", ac))
-            for field, label, description in verdicts:
-                for item, reason in _cde_failures(description):
-                    issue_type = _cde_issue_type(reason)
-                    if issue_type is None or not reason or reason.lower() == "nan":
-                        continue
-                    what = f"{label} '{item}'" if item else label
-                    record["issues"].append({"type": issue_type, "variable": variable, "row": None,
-                                             "field": field, "message": f"{what}: {reason}"})
+        _validator_issues(path, out_csv, record)
+    except Exception as e:
+        logger.warning("concept validator failed for %s: %s", cohort_id, e)
+        record["status"] = "error"
+        record["issues"].append({"type": "concepts.check_failed", "variable": None, "row": None,
+                                 "message": f"The concept validator stopped with an error: {e}"})
+    finally:
+        if os.path.exists(out_csv):
+            os.remove(out_csv)
 
-        # S10 to S14 beyond what the validator checks (src/concept_semantics.py).
+    # S10 to S14 against the local graph (src/concept_semantics.py), whatever
+    # the validator made of the dictionary: its structure check stopping early
+    # (a missing column, an unknown DOMAIN) must not hide the concept problems.
+    try:
         from src.concept_semantics import check_dictionary
         semantics = check_dictionary(path)
         record["issues"].extend(semantics["issues"])
-        return record
     except Exception as e:
         logger.warning("concept check failed for %s: %s", cohort_id, e)
         record["status"] = "error"
         record["issues"].append({"type": "concepts.check_failed", "variable": None, "row": None,
                                  "message": f"The concept check stopped with an error: {e}"})
-        return record
-    finally:
-        if os.path.exists(out_csv):
-            os.remove(out_csv)
+    return record
+
+
+def _validator_issues(path: str, out_csv: str, record: dict[str, Any]) -> None:
+    """The CohortVarLinker validator's verdicts on one dictionary, into record."""
+    from CohortVarLinker.validate_cde import validate_dictionary
+
+    verdict = validate_dictionary(path, out_csv)
+    result = pd.read_csv(out_csv) if os.path.exists(out_csv) else pd.DataFrame()
+    if verdict is None:
+        # The structure check failed before any concept was looked at; its
+        # CSV holds one row per problem with a status and a description.
+        record["status"] = "structure_failed"
+        for _, r in result.iterrows():
+            text = str(r.get("description") or "Structure check failed")
+            issue_type = "syntax.invalid_domain" if "column 'domain'" in text else "concepts.structure"
+            record["issues"].append({"type": issue_type, "variable": None, "row": None, "message": text})
+        return
+    record["status"] = "passed" if verdict else "failed"
+    for _, r in result.iterrows():
+        if str(r.get("overall_status", "")).strip() != "FAIL":
+            continue
+        variable = str(r.get("variable name") or "").strip() or None
+        verdicts = [(field, label, str(r.get(reason_col) or ""))
+                    for field, label, status_col, reason_col in _CONCEPT_COMPONENTS
+                    if str(r.get(status_col, "")).strip() == "FAIL"]
+        ac = _additional_context_reason(str(r.get("additional_context_status", "")))
+        if ac:
+            verdicts.append(("additional_context", "Additional context concept", ac))
+        for field, label, description in verdicts:
+            for item, reason in _cde_failures(description):
+                issue_type = _cde_issue_type(reason)
+                if issue_type is None or not reason or reason.lower() == "nan":
+                    continue
+                what = f"{label} '{item}'" if item else label
+                record["issues"].append({"type": issue_type, "variable": variable, "row": None,
+                                         "field": field, "message": f"{what}: {reason}"})
 
 
 def _run_concept_check(cohort_ids: list[str]) -> None:
