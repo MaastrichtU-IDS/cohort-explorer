@@ -1193,6 +1193,8 @@ def initialize_cache_from_excel(excel_filepath: str, user_email: str | None = No
         # Process each row to create cohort objects
         for _i, row in df.iterrows():
             cohort_id = str(row["study name"]).strip()
+            if not cohort_id or cohort_id.lower() == "nan":
+                continue  # a row without a study name is not a study
             logging.info(f"Processing cohort: {cohort_id}")
             
             # Create a basic Cohort object.

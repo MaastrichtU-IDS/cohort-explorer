@@ -2463,8 +2463,13 @@ def cohorts_metadata_file_to_graph(filepath: str) -> Dataset:
     parent_studies: dict[str, list[str]] = {}  # normalized study name -> normalized "part of study" names
 
     for _i, row in df.iterrows():
-        print("now processing cohorts' metadata row: ", _i, row)
         cohort_id = str(row["study name"]).strip()
+        # A row without a study name (a stray note or formatting further down the
+        # sheet) is not a study; CohortVarLinker's generate_studies_kg skips it too.
+        if not cohort_id or cohort_id.lower() == "nan":
+            logging.info(f"Cohorts metadata: row {_i + 2} has no study name, skipped")
+            continue
+        print("now processing cohorts' metadata row: ", _i, row)
         # print(cohort_id)
         cohort_uri = get_cohort_uri(cohort_id)
         # Use CMEO ontology: cmeo:study instead of icare:Cohort
