@@ -2,7 +2,7 @@
 
 import React, {useEffect, useState} from 'react';
 import Link from 'next/link';
-import {Settings, Shield, AlertTriangle, ArrowRight, Database, Search} from 'react-feather';
+import {Settings, Shield, AlertTriangle, ArrowRight, Database, Search, Upload} from 'react-feather';
 import {SparklesIcon} from '@/components/Icons';
 import {useCohorts} from '@/components/CohortsContext';
 import {apiUrl} from '@/utils';
@@ -240,7 +240,9 @@ ORDER BY DESC(?triples)`;
         </div>
       )}
 
-      <div className="card bg-base-200 shadow-md">
+      <CohortsSheetCard />
+
+      <div className="card bg-base-200 shadow-md mt-6">
         <div className="card-body">
           <h2 className="card-title text-lg">TIME-CHF Testing</h2>
           <p className="text-sm text-base-content/70 mb-4">
@@ -628,6 +630,103 @@ function ConstellationModeCard() {
           ))}
         </div>
         {err && <div className="alert alert-error text-sm mt-2">{err}</div>}
+      </div>
+    </div>
+  );
+}
+
+// Replace the cohorts spreadsheet (POST /upload-cohorts-metadata). The backend
+// checks the sheet first: problems stop the upload and come back as a list
+// (nothing is replaced); on success it sums up the change, with any warnings.
+function CohortsSheetCard() {
+  const [file, setFile] = useState<File | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const [result, setResult] = useState<{
+    ok: boolean;
+    message: string;
+    problems: string[];
+    warnings: string[];
+  } | null>(null);
+  const inputRef = React.useRef<HTMLInputElement>(null);
+
+  const upload = async () => {
+    if (!file) return;
+    if (!window.confirm(`Replace the cohorts spreadsheet with "${file.name}"? This updates every cohort's metadata.`)) return;
+    setUploading(true);
+    setResult(null);
+    try {
+      const form = new FormData();
+      form.append('cohorts_metadata', file);
+      const res = await fetch(`${apiUrl}/upload-cohorts-metadata`, {method: 'POST', credentials: 'include', body: form});
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        setResult({ok: true, message: data.message || 'Uploaded.', problems: [], warnings: data.warnings || []});
+        setFile(null);
+        if (inputRef.current) inputRef.current.value = '';
+      } else {
+        const d = data.detail;
+        if (d && typeof d === 'object') {
+          setResult({ok: false, message: d.message || `Upload failed (HTTP ${res.status})`,
+                     problems: d.problems || [], warnings: d.warnings || []});
+        } else {
+          setResult({ok: false, message: (typeof d === 'string' && d) || `Upload failed (HTTP ${res.status})`,
+                     problems: [], warnings: []});
+        }
+      }
+    } catch (e: any) {
+      setResult({ok: false, message: e.message || 'Upload failed', problems: [], warnings: []});
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  return (
+    <div className="card bg-base-200 shadow-md">
+      <div className="card-body">
+        <h2 className="card-title text-lg flex items-center gap-2">
+          <Upload size={18} /> Cohorts spreadsheet
+        </h2>
+        <p className="text-sm text-base-content/70 mb-2">
+          Upload a new iCARE4CVD cohorts spreadsheet (.xlsx, sheet &quot;Descriptions&quot;). It is checked first; if it
+          has problems, nothing is changed and they are listed here.
+        </p>
+        <div className="flex flex-wrap items-center gap-3">
+          <input
+            ref={inputRef}
+            type="file"
+            accept=".xlsx"
+            className="file-input file-input-bordered file-input-sm w-full max-w-xs"
+            onChange={e => { setFile(e.target.files?.[0] || null); setResult(null); }}
+            disabled={uploading}
+          />
+          <button className="btn btn-primary btn-sm" onClick={upload} disabled={!file || uploading}>
+            {uploading ? <span className="loading loading-spinner loading-sm"></span> : <Upload size={14} />}
+            Upload
+          </button>
+        </div>
+
+        {result && (
+          <div className={`alert ${result.ok ? 'alert-success' : 'alert-error'} mt-4 items-start`}>
+            <div className="w-full">
+              <p className="font-medium">{result.message}</p>
+              {result.problems.length > 0 && (
+                <ul className="list-disc ml-5 mt-2 text-sm space-y-1">
+                  {result.problems.map((p, i) => <li key={i}>{p}</li>)}
+                </ul>
+              )}
+            </div>
+          </div>
+        )}
+        {result && result.warnings.length > 0 && (
+          <div className="alert alert-warning mt-2 items-start">
+            <div className="w-full">
+              <p className="font-medium">Warnings</p>
+              <ul className="list-disc ml-5 mt-1 text-sm space-y-1">
+                {result.warnings.map((w, i) => <li key={i}>{w}</li>)}
+              </ul>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
