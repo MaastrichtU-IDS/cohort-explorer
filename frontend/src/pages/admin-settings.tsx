@@ -719,7 +719,7 @@ function CohortsSheetCard() {
           <p className="text-xs text-base-content/60 mt-2">
             {current.uploaded
               ? <>In effect: the spreadsheet uploaded {current.uploaded}
-                  {current.cohorts !== null && <>, with {current.cohorts} cohort{current.cohorts === 1 ? '' : 's'} in {current.rows} row{current.rows === 1 ? '' : 's'}</>}.
+                  {current.cohorts !== null && <>, with {current.cohorts} cohort{current.cohorts === 1 ? '' : 's'}</>}.
                   {current.error && <span className="text-error"> {current.error}</span>}</>
               : 'No cohorts spreadsheet has been uploaded yet.'}
           </p>
