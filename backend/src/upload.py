@@ -2378,41 +2378,243 @@ async def post_create_provision_dcr(
 COHORTS_METADATA_FILEPATH = os.path.join(settings.data_folder, "iCARE4CVD_Cohorts.xlsx")
 
 
+# Columns of the cohorts spreadsheet the studies graph and the cohort cache read
+# (lower-cased, as read_cohorts_sheet gives them). Only "study name" is required;
+# a missing other column leaves that field empty for every cohort, so the upload
+# goes through and says so. Pairs are a current name and the one it replaced.
+_SHEET_COLUMNS: list[tuple[str, ...]] = [
+    ("institute",), ("data provider", "study contact person"),
+    ("data provider email address", "study contact person email address"),
+    ("pi", "administrator"), ("pi email address", "administrator email address"),
+    ("study type",), ("study design",), ("number of participants",), ("ongoing",),
+    ("start date",), ("end date",), ("study objective",), ("morbidity",),
+    ("primary outcome specification",), ("secondary outcome specification",),
+    ("population location",), ("language",), ("mixed sex",), ("age distribution",),
+    ("references",), ("part of study",),
+]
+_EMAIL_COLUMNS = ["data provider email address", "study contact person email address",
+                  "pi email address", "administrator email address"]
+
+
+def _sheet_study_name(row: pd.Series) -> str:
+    name = str(row.get("study name", "")).strip()
+    return "" if name.lower() == "nan" else name
+
+
+def check_cohorts_sheet(filepath: str) -> dict[str, Any]:
+    """Everything wrong with a cohorts spreadsheet, before anything is replaced.
+
+    problems: what stops the upload (the sheet cannot be read, no "study name"
+    column, no cohort at all, two rows for one study, a row the graph cannot be
+    built from). warnings: what goes through but deserves a look (missing
+    optional columns, rows without a study name that hold other text, email
+    cells that are not email addresses, "part of study" naming no study of the
+    sheet). Also the cohorts (study names in sheet order) and, when there are
+    no problems, the built graph."""
+    problems: list[str] = []
+    warnings: list[str] = []
+    result: dict[str, Any] = {"problems": problems, "warnings": warnings, "cohorts": [], "graph": None}
+    try:
+        df = read_cohorts_sheet(filepath)
+    except ValueError as e:
+        # pandas: "Worksheet named 'Descriptions' not found", or not a spreadsheet at all
+        try:
+            sheets = pd.ExcelFile(filepath).sheet_names
+            problems.append(f'The spreadsheet has no sheet named "Descriptions" (its sheets: {", ".join(sheets)}).')
+        except Exception:
+            problems.append(f"The file could not be read as an Excel spreadsheet (.xlsx): {e}")
+        return result
+    except Exception as e:
+        problems.append(f"The file could not be read as an Excel spreadsheet (.xlsx): {e}")
+        return result
+
+    if "study name" not in df.columns:
+        problems.append('The "Descriptions" sheet has no "Study Name" column, so no cohort can be read. '
+                        f"Its columns: {', '.join(str(c) for c in df.columns)}.")
+        return result
+    for names in _SHEET_COLUMNS:
+        if not any(n in df.columns for n in names):
+            shown = " (or " + ", ".join(f'"{n}"' for n in names[1:]) + ")" if len(names) > 1 else ""
+            warnings.append(f'Column "{names[0]}"{shown} is missing: that field will be empty for every cohort.')
+
+    seen: dict[str, list[tuple[int, str]]] = {}
+    for i, row in df.iterrows():
+        line = int(i) + 2  # row 1 is the header
+        name = _sheet_study_name(row)
+        if not name:
+            filled = [str(c) for c in df.columns if str(row.get(c, "")).strip() not in ("", "nan")]
+            if filled:
+                shown = ", ".join(filled[:5]) + (" and more" if len(filled) > 5 else "")
+                warnings.append(f"Row {line} has no study name but has text in {shown}; it is skipped.")
+            continue
+        # Two names that only differ in case or spacing are one study in the graph.
+        seen.setdefault(normalize_text(name) or name.lower(), []).append((line, name))
+        for col in _EMAIL_COLUMNS:
+            cell = str(row.get(col, "")).strip()
+            if is_valid_value(cell):  # empty and "Not Applicable" are no address, not a wrong one
+                bad = [e.strip() for e in cell.split(";") if e.strip() and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", e.strip())]
+                if bad:
+                    warnings.append(f"Row {line} ({name}): \"{col}\" holds {', '.join(repr(b) for b in bad)}, "
+                                    f"which is not an email address (several addresses are separated by ;). "
+                                    f"Data access in Decentriq is granted by these addresses.")
+        parents = str(row.get("part of study", "")).strip()
+        if parents and parents.lower() != "nan":
+            result.setdefault("_parents", []).append((line, name, [p.strip() for p in parents.split(";") if p.strip()]))
+
+    for rows in seen.values():
+        if len(rows) > 1:
+            listed = "; ".join(f"row {line} ({name})" for line, name in rows)
+            problems.append(f"One study appears in several rows: {listed}. Each study must have exactly one row.")
+    result["cohorts"] = [rows[0][1] for rows in seen.values()]
+    for line, name, parents in result.pop("_parents", []):
+        for parent in parents:
+            if (normalize_text(parent) or parent.lower()) not in seen:
+                warnings.append(f'Row {line} ({name}): "part of study" names "{parent}", which is not a study in this sheet; '
+                                f"no link to it is made.")
+    if not result["cohorts"]:
+        problems.append("The sheet has no row with a study name, so it holds no cohort.")
+    if problems:
+        return result
+
+    row_problems: list[str] = []
+    g = cohorts_metadata_file_to_graph(filepath, problems=row_problems)
+    problems.extend(row_problems)
+    if not problems:
+        result["graph"] = g
+    return result
+
+
+def _day_first(ts: float) -> str:
+    return datetime.fromtimestamp(ts).strftime("%d.%m.%Y %H:%M")
+
+
 @router.post(
     "/upload-cohorts-metadata",
     name="Upload metadata file for all cohorts",
     response_description="Upload result",
 )
-async def upload_cohorts_metadata(
+def upload_cohorts_metadata(
     background_tasks: BackgroundTasks,
     user: Any = Depends(get_current_user),
     cohorts_metadata: UploadFile = File(...),
 ) -> dict[str, Any]:
-    """Upload the file with all cohorts metadata to the server and triplestore."""
+    """Replace the cohorts spreadsheet and the studies graph built from it.
+
+    The upload is checked first, in a file of its own: when it has problems
+    nothing is replaced and the answer (422) lists every problem with its row.
+    Otherwise the previous spreadsheet is kept in previous_cohorts_metadata/,
+    the studies graph is replaced, the cohort cache is refreshed in the
+    background, and the answer sums up the change: cohorts in the new sheet,
+    in the previous one and its date, which were added or removed, and any
+    warnings. (A plain def: the work is blocking and runs in the thread pool.)
+    """
     if user["email"] not in settings.admins_list:
         raise HTTPException(status_code=403, detail="You need to be admin to perform this action.")
-    with open(COHORTS_METADATA_FILEPATH, "wb") as buffer:
+
+    folder = os.path.dirname(COHORTS_METADATA_FILEPATH)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    incoming = os.path.join(folder, f".iCARE4CVD_Cohorts.upload_{stamp}_{os.getpid()}.xlsx")
+    with open(incoming, "wb") as buffer:
         shutil.copyfileobj(cohorts_metadata.file, buffer)
-    g = cohorts_metadata_file_to_graph(COHORTS_METADATA_FILEPATH)
-    if len(g) > 0:
-        # The graph is REPLACED, not appended to: the store call below adds
-        # triples, so the current studies graph is emptied first (the legacy
-        # icare graph too, for stores that still carry one). Before this the
-        # delete hit only the legacy graph and every upload piled a new copy of
-        # the studies metadata onto the old one.
+
+    try:
+        check = check_cohorts_sheet(incoming)
+        if check["problems"]:
+            raise HTTPException(status_code=422, detail={
+                "message": (f"The spreadsheet was not uploaded: {len(check['problems'])} problem(s) to fix. "
+                            "Nothing was changed."),
+                "problems": check["problems"],
+                "warnings": check["warnings"],
+            })
+
+        # The sheet it replaces: how many cohorts it had, and from when.
+        previous: dict[str, Any] = {"cohorts": None, "date": None, "names": []}
+        if os.path.exists(COHORTS_METADATA_FILEPATH):
+            previous["date"] = _day_first(os.path.getmtime(COHORTS_METADATA_FILEPATH))
+            try:
+                old = read_cohorts_sheet(COHORTS_METADATA_FILEPATH)
+                names = [n for n in (_sheet_study_name(r) for _, r in old.iterrows()) if n] if "study name" in old.columns else []
+                previous["names"] = list(dict.fromkeys(names))
+                previous["cohorts"] = len(previous["names"])
+            except Exception as e:
+                logging.warning(f"Previous cohorts spreadsheet could not be read: {e}")
+
+        g = check["graph"]
+        # The graph is REPLACED, not appended to: the store call adds triples, so
+        # the current studies graph is emptied first (the legacy icare graph too).
         delete_existing_triples(STUDIES_METADATA_GRAPH)
         delete_existing_triples(ICARE["graph/metadata"])
-        publish_graph_to_endpoint(g)
+        if not publish_graph_to_endpoint(g):
+            # Put the previous studies graph back, so the explorer is not left without one.
+            restored = False
+            if os.path.exists(COHORTS_METADATA_FILEPATH):
+                try:
+                    delete_existing_triples(STUDIES_METADATA_GRAPH)
+                    restored = publish_graph_to_endpoint(cohorts_metadata_file_to_graph(COHORTS_METADATA_FILEPATH))
+                except Exception as e:
+                    logging.error(f"Restoring the previous studies graph failed: {e}")
+            raise HTTPException(status_code=502, detail={
+                "message": ("The spreadsheet is fine, but the triplestore refused the new studies graph "
+                            "(see the backend log). Nothing was replaced; "
+                            + ("the previous studies graph was put back." if restored
+                               else "putting the previous studies graph back failed too: rebuild it from the "
+                                    "previous spreadsheet (admin graph rebuild).")),
+                "problems": [], "warnings": check["warnings"],
+            })
 
-    # Refresh the cache directly from the Excel file we just saved — independent of the
-    # triplestore. Runs in the background to avoid blocking the response.
+        # Keep the previous sheet, then put the new one in its place.
+        if os.path.exists(COHORTS_METADATA_FILEPATH):
+            archive = os.path.join(folder, "previous_cohorts_metadata")
+            os.makedirs(archive, exist_ok=True)
+            old_stamp = datetime.fromtimestamp(os.path.getmtime(COHORTS_METADATA_FILEPATH)).strftime("%Y%m%d_%H%M%S")
+            shutil.copy2(COHORTS_METADATA_FILEPATH, os.path.join(archive, f"iCARE4CVD_Cohorts_{old_stamp}.xlsx"))
+        os.replace(incoming, COHORTS_METADATA_FILEPATH)
+    finally:
+        if os.path.exists(incoming):
+            os.remove(incoming)
+
+    # Refresh the cache from the Excel file just saved, independent of the
+    # triplestore; in the background, so the answer does not wait for it.
     from src.cohort_cache import initialize_cache_from_excel
     background_tasks.add_task(initialize_cache_from_excel, COHORTS_METADATA_FILEPATH, user["email"])
     logging.info("Cache refresh (from Excel source file) scheduled after cohorts metadata update")
-    
+
+    new_names = check["cohorts"]
+    old_key = {n.lower(): n for n in previous["names"]}
+    new_key = {n.lower(): n for n in new_names}
+    added = [n for k, n in new_key.items() if k not in old_key]
+    removed = [n for k, n in old_key.items() if k not in new_key]
+    with_dictionary = [n for n in removed if os.path.isdir(os.path.join(settings.cohort_folder, n))]
+
+    if previous["cohorts"] is not None:
+        summary = (f"Uploaded. The new sheet has {len(new_names)} cohorts; the previous sheet "
+                   f"(uploaded {previous['date']}) had {previous['cohorts']}.")
+    elif previous["date"]:
+        summary = (f"Uploaded. The new sheet has {len(new_names)} cohorts; the previous sheet "
+                   f"(uploaded {previous['date']}) could not be read.")
+    else:
+        summary = f"Uploaded. The new sheet has {len(new_names)} cohorts; there was no previous sheet."
+    if added:
+        summary += f" Added: {', '.join(added)}."
+    if removed:
+        summary += f" Removed: {', '.join(removed)}."
+    if with_dictionary:
+        summary += (f" {', '.join(with_dictionary)} still {'has' if len(with_dictionary) == 1 else 'have'} an uploaded "
+                    f"dictionary but will no longer show on the explore page.")
+    if check["warnings"]:
+        summary += f" {len(check['warnings'])} warning(s) below."
+    summary += " The explore page updates in a few minutes."
+
     return {
-        "message": "Cohorts metadata file has been successfully uploaded and processed. The cache will be refreshed in the background and changes will be visible in a few minutes.",
-        "triples_count": len(g)
+        "message": summary,
+        "cohorts_in_new_sheet": len(new_names),
+        "cohorts_in_previous_sheet": previous["cohorts"],
+        "previous_sheet_uploaded": previous["date"],
+        "added": added,
+        "removed": removed,
+        "removed_with_dictionary": with_dictionary,
+        "warnings": check["warnings"],
+        "triples_count": len(g),
     }
 
 
@@ -2451,12 +2653,22 @@ def is_valid_value(value: Any) -> bool:
 #     DCR permissions, institution, studyType, availableDataTypes, ...), plain
 #     KG-local predicates with no ontology class.
 # kg_queries.cohorts_metadata_query and cohort_cache's email query read it.
-def cohorts_metadata_file_to_graph(filepath: str) -> Dataset:
+def read_cohorts_sheet(filepath: str) -> pd.DataFrame:
+    """The "Descriptions" sheet of the cohorts spreadsheet, empty cells as "",
+    headers trimmed, inner whitespace collapsed and lower-cased (a stray space or
+    a line break in a header cell must not hide a column)."""
     df = pd.read_excel(filepath, sheet_name="Descriptions")
     df = df.fillna("")
-    # Headers: trimmed, inner whitespace collapsed, lower-cased (a stray space or a
-    # line break in a header cell must not hide a column).
     df.columns = [" ".join(str(c).split()).lower() for c in df.columns]
+    return df
+
+
+def cohorts_metadata_file_to_graph(filepath: str, problems: list[str] | None = None) -> Dataset:
+    """The studies_metadata graph of the cohorts spreadsheet. A row that cannot be
+    turned into triples raises a ValueError naming the row; with `problems`
+    given, it is recorded there instead and the remaining rows are still built
+    (so every broken row is reported at once)."""
+    df = read_cohorts_sheet(filepath)
     g = init_graph()
     metadata_graph = STUDIES_METADATA_GRAPH
     study_designs: dict[str, URIRef] = {}   # normalized study name -> study design node
@@ -2469,198 +2681,206 @@ def cohorts_metadata_file_to_graph(filepath: str) -> Dataset:
         if not cohort_id or cohort_id.lower() == "nan":
             logging.info(f"Cohorts metadata: row {_i + 2} has no study name, skipped")
             continue
-        print("now processing cohorts' metadata row: ", _i, row)
-        # print(cohort_id)
-        cohort_uri = get_cohort_uri(cohort_id)
-        # Use CMEO ontology: cmeo:study instead of icare:Cohort
-        g.add((cohort_uri, RDF.type, CMEO_LOCAL.study, metadata_graph))
-        g.add((cohort_uri, DC.identifier, Literal(cohort_id), metadata_graph))
-        g.add((cohort_uri, RDFS.label, Literal(cohort_id), metadata_graph))
-        # Study design execution - needed for SPARQL query to find organization
-        study_design_execution_uri = URIRef(cohort_uri + "/study_design_execution")
-        g.add((study_design_execution_uri, RDF.type, OntologyNamespaces.OBI.value.study_design_execution, metadata_graph))
+        try:
+            print("now processing cohorts' metadata row: ", _i, row)
+            # print(cohort_id)
+            cohort_uri = get_cohort_uri(cohort_id)
+            # Use CMEO ontology: cmeo:study instead of icare:Cohort
+            g.add((cohort_uri, RDF.type, CMEO_LOCAL.study, metadata_graph))
+            g.add((cohort_uri, DC.identifier, Literal(cohort_id), metadata_graph))
+            g.add((cohort_uri, RDFS.label, Literal(cohort_id), metadata_graph))
+            # Study design execution - needed for SPARQL query to find organization
+            study_design_execution_uri = URIRef(cohort_uri + "/study_design_execution")
+            g.add((study_design_execution_uri, RDF.type, OntologyNamespaces.OBI.value.study_design_execution, metadata_graph))
         
-        # Institute/Organization - create OBI structure matching study_kg.py
-        if is_valid_value(row.get("institute", "")):
-            organization_uri = URIRef(cohort_uri + "/institute")
-            g.add((organization_uri, RDF.type, OntologyNamespaces.OBI.value.organization, metadata_graph))
-            g.add((study_design_execution_uri, OntologyNamespaces.RO.value.has_participant, organization_uri, metadata_graph))
-            g.add((organization_uri, OntologyNamespaces.CMEO.value.has_value, Literal(row["institute"], datatype=XSD.string), metadata_graph))
-            # Also keep the simple predicate for backward compatibility
-            g.add((cohort_uri, CMEO_LOCAL.institution, Literal(row["institute"]), metadata_graph))
+            # Institute/Organization - create OBI structure matching study_kg.py
+            if is_valid_value(row.get("institute", "")):
+                organization_uri = URIRef(cohort_uri + "/institute")
+                g.add((organization_uri, RDF.type, OntologyNamespaces.OBI.value.organization, metadata_graph))
+                g.add((study_design_execution_uri, OntologyNamespaces.RO.value.has_participant, organization_uri, metadata_graph))
+                g.add((organization_uri, OntologyNamespaces.CMEO.value.has_value, Literal(row["institute"], datatype=XSD.string), metadata_graph))
+                # Also keep the simple predicate for backward compatibility
+                g.add((cohort_uri, CMEO_LOCAL.institution, Literal(row["institute"]), metadata_graph))
             
-            # Contact columns: current names first, previous ones as fallback.
-            def _col(*names: str) -> str:
-                for name in names:
-                    v = row.get(name, "")
-                    if is_valid_value(v):
-                        return str(v)
-                return ""
-            # Data provider (previously "study contact person") - OBI structure matching study_kg.py
-            if _col("data provider", "study contact person"):
-                contact_person_name = _col("data provider", "study contact person")
-                contact_uri = URIRef(cohort_uri + "/" + normalize_text(contact_person_name))
-                study_contact_person_role_uri = URIRef(cohort_uri + "/study_contact_person_role")
+                # Contact columns: current names first, previous ones as fallback.
+                def _col(*names: str) -> str:
+                    for name in names:
+                        v = row.get(name, "")
+                        if is_valid_value(v):
+                            return str(v)
+                    return ""
+                # Data provider (previously "study contact person") - OBI structure matching study_kg.py
+                if _col("data provider", "study contact person"):
+                    contact_person_name = _col("data provider", "study contact person")
+                    contact_uri = URIRef(cohort_uri + "/" + normalize_text(contact_person_name))
+                    study_contact_person_role_uri = URIRef(cohort_uri + "/study_contact_person_role")
                 
-                # Person entity
-                g.add((contact_uri, RDF.type, OntologyNamespaces.NCBI.value.homo_sapiens, metadata_graph))
-                g.add((organization_uri, OntologyNamespaces.OBI.value.has_member, contact_uri, metadata_graph))
-                g.add((contact_uri, OntologyNamespaces.OBI.value.member_of, organization_uri, metadata_graph))
-                g.add((contact_uri, OntologyNamespaces.CMEO.value.has_value, Literal(contact_person_name, datatype=XSD.string), metadata_graph))
+                    # Person entity
+                    g.add((contact_uri, RDF.type, OntologyNamespaces.NCBI.value.homo_sapiens, metadata_graph))
+                    g.add((organization_uri, OntologyNamespaces.OBI.value.has_member, contact_uri, metadata_graph))
+                    g.add((contact_uri, OntologyNamespaces.OBI.value.member_of, organization_uri, metadata_graph))
+                    g.add((contact_uri, OntologyNamespaces.CMEO.value.has_value, Literal(contact_person_name, datatype=XSD.string), metadata_graph))
                 
-                # Role entity
-                g.add((study_contact_person_role_uri, RDF.type, OntologyNamespaces.CMEO.value.study_contact_person_role, metadata_graph))
-                g.add((contact_uri, OntologyNamespaces.RO.value.has_role, study_contact_person_role_uri, metadata_graph))
-                g.add((study_contact_person_role_uri, OntologyNamespaces.RO.value.role_of, contact_uri, metadata_graph))
-                g.add((study_contact_person_role_uri, OntologyNamespaces.CMEO.value.has_value, Literal(contact_person_name, datatype=XSD.string), metadata_graph))
+                    # Role entity
+                    g.add((study_contact_person_role_uri, RDF.type, OntologyNamespaces.CMEO.value.study_contact_person_role, metadata_graph))
+                    g.add((contact_uri, OntologyNamespaces.RO.value.has_role, study_contact_person_role_uri, metadata_graph))
+                    g.add((study_contact_person_role_uri, OntologyNamespaces.RO.value.role_of, contact_uri, metadata_graph))
+                    g.add((study_contact_person_role_uri, OntologyNamespaces.CMEO.value.has_value, Literal(contact_person_name, datatype=XSD.string), metadata_graph))
                 
-                # Email entity for contact person
-                if _col("data provider email address", "study contact person email address"):
-                    contact_email = _col("data provider email address", "study contact person email address").strip()
-                    email_uri = URIRef(study_contact_person_role_uri + "/email_address")
-                    g.add((email_uri, RDF.type, OntologyNamespaces.OBI.value.email_address, metadata_graph))
-                    g.add((email_uri, OntologyNamespaces.IAO.value.is_about, contact_uri, metadata_graph))
-                    g.add((email_uri, OntologyNamespaces.CMEO.value.has_value, Literal(contact_email, datatype=XSD.string), metadata_graph))
-                    # Also add to cmeo:email for permissions
-                    for email in contact_email.split(";"):
-                        g.add((cohort_uri, CMEO_LOCAL.email, Literal(email.strip().lower()), metadata_graph))
+                    # Email entity for contact person
+                    if _col("data provider email address", "study contact person email address"):
+                        contact_email = _col("data provider email address", "study contact person email address").strip()
+                        email_uri = URIRef(study_contact_person_role_uri + "/email_address")
+                        g.add((email_uri, RDF.type, OntologyNamespaces.OBI.value.email_address, metadata_graph))
+                        g.add((email_uri, OntologyNamespaces.IAO.value.is_about, contact_uri, metadata_graph))
+                        g.add((email_uri, OntologyNamespaces.CMEO.value.has_value, Literal(contact_email, datatype=XSD.string), metadata_graph))
+                        # Also add to cmeo:email for permissions
+                        for email in contact_email.split(";"):
+                            g.add((cohort_uri, CMEO_LOCAL.email, Literal(email.strip().lower()), metadata_graph))
             
-            # PI (previously "administrator") - OBI structure matching study_kg.py
-            if _col("pi", "administrator"):
-                admin_name = _col("pi", "administrator")
-                administrator_person_uri = URIRef(cohort_uri + "/" + normalize_text(admin_name))
+                # PI (previously "administrator") - OBI structure matching study_kg.py
+                if _col("pi", "administrator"):
+                    admin_name = _col("pi", "administrator")
+                    administrator_person_uri = URIRef(cohort_uri + "/" + normalize_text(admin_name))
                 
-                # Person entity
-                g.add((administrator_person_uri, RDF.type, OntologyNamespaces.NCBI.value.homo_sapiens, metadata_graph))
-                g.add((administrator_person_uri, OntologyNamespaces.OBI.value.member_of, organization_uri, metadata_graph))
-                g.add((administrator_person_uri, OntologyNamespaces.CMEO.value.has_value, Literal(admin_name, datatype=XSD.string), metadata_graph))
+                    # Person entity
+                    g.add((administrator_person_uri, RDF.type, OntologyNamespaces.NCBI.value.homo_sapiens, metadata_graph))
+                    g.add((administrator_person_uri, OntologyNamespaces.OBI.value.member_of, organization_uri, metadata_graph))
+                    g.add((administrator_person_uri, OntologyNamespaces.CMEO.value.has_value, Literal(admin_name, datatype=XSD.string), metadata_graph))
                 
-                # Role entity
-                administrator_role_uri = URIRef(cohort_uri + "/administrator_role")
-                g.add((administrator_role_uri, RDF.type, OntologyNamespaces.CMEO.value.administrator_role, metadata_graph))
-                g.add((administrator_person_uri, OntologyNamespaces.RO.value.has_role, administrator_role_uri, metadata_graph))
-                g.add((administrator_role_uri, OntologyNamespaces.RO.value.role_of, administrator_person_uri, metadata_graph))
-                g.add((administrator_role_uri, OntologyNamespaces.CMEO.value.has_value, Literal(admin_name, datatype=XSD.string), metadata_graph))
+                    # Role entity
+                    administrator_role_uri = URIRef(cohort_uri + "/administrator_role")
+                    g.add((administrator_role_uri, RDF.type, OntologyNamespaces.CMEO.value.administrator_role, metadata_graph))
+                    g.add((administrator_person_uri, OntologyNamespaces.RO.value.has_role, administrator_role_uri, metadata_graph))
+                    g.add((administrator_role_uri, OntologyNamespaces.RO.value.role_of, administrator_person_uri, metadata_graph))
+                    g.add((administrator_role_uri, OntologyNamespaces.CMEO.value.has_value, Literal(admin_name, datatype=XSD.string), metadata_graph))
                 
-                # Email entity for administrator
-                if _col("pi email address", "administrator email address"):
-                    admin_email = _col("pi email address", "administrator email address").strip()
-                    email_uri = URIRef(administrator_person_uri + "/email_address")
-                    g.add((email_uri, RDF.type, OntologyNamespaces.OBI.value.email_address, metadata_graph))
-                    g.add((email_uri, OntologyNamespaces.IAO.value.is_about, administrator_person_uri, metadata_graph))
-                    g.add((email_uri, OntologyNamespaces.CMEO.value.has_value, Literal(admin_email, datatype=XSD.string), metadata_graph))
-                    # Also add to cmeo:email for permissions
-                    for email in admin_email.split(";"):
-                        g.add((cohort_uri, CMEO_LOCAL.email, Literal(email.strip().lower()), metadata_graph))
-        # References
-        if is_valid_value(row.get("references", "")):
-            for reference in row["references"].split(";"):
-                g.add((cohort_uri, CMEO_LOCAL.references, Literal(reference.strip()), metadata_graph))
+                    # Email entity for administrator
+                    if _col("pi email address", "administrator email address"):
+                        admin_email = _col("pi email address", "administrator email address").strip()
+                        email_uri = URIRef(administrator_person_uri + "/email_address")
+                        g.add((email_uri, RDF.type, OntologyNamespaces.OBI.value.email_address, metadata_graph))
+                        g.add((email_uri, OntologyNamespaces.IAO.value.is_about, administrator_person_uri, metadata_graph))
+                        g.add((email_uri, OntologyNamespaces.CMEO.value.has_value, Literal(admin_email, datatype=XSD.string), metadata_graph))
+                        # Also add to cmeo:email for permissions
+                        for email in admin_email.split(";"):
+                            g.add((cohort_uri, CMEO_LOCAL.email, Literal(email.strip().lower()), metadata_graph))
+            # References
+            if is_valid_value(row.get("references", "")):
+                for reference in str(row["references"]).split(";"):
+                    g.add((cohort_uri, CMEO_LOCAL.references, Literal(reference.strip()), metadata_graph))
                 
-        # Additional metadata fields
-        if is_valid_value(row.get("population location", "")):
-            g.add((cohort_uri, CMEO_LOCAL.populationLocation, Literal(row["population location"]), metadata_graph))
-        if is_valid_value(row.get("language", "")):
-            g.add((cohort_uri, CMEO_LOCAL.language, Literal(row["language"]), metadata_graph))
-        if is_valid_value(row.get("frequency of data collection", "")):
-            g.add((cohort_uri, CMEO_LOCAL.dataCollectionFrequency, Literal(row["frequency of data collection"]), metadata_graph))
-        if is_valid_value(row.get("interventions", "")):
-            g.add((cohort_uri, CMEO_LOCAL.interventions, Literal(row["interventions"]), metadata_graph))
-        # Oct-2025 column, kept verbatim as a cohort-level literal. The sheet's "data access"
-        # and "data available in dec" columns are not stored: DCR profiling is
-        # tracked by the explorer itself.
-        if is_valid_value(row.get("available data types", "")):
-            g.add((cohort_uri, CMEO_LOCAL.availableDataTypes, Literal(str(row["available data types"]).strip()), metadata_graph))
-        if is_valid_value(row["study type"]):
-            # Split study types on '/' and add each as a separate triple
-            study_types = [st.strip() for st in row["study type"].split("/")]
-            for study_type in study_types:
-                g.add((cohort_uri, CMEO_LOCAL.cohortType, Literal(study_type), metadata_graph))
-        if is_valid_value(row["study design"]):
-            g.add((cohort_uri, CMEO_LOCAL.studyType, Literal(row["study design"]), metadata_graph))
-        #if is_valid_value(row["Study duration"]):
-        #    g.add((cohort_uri, ICARE.studyDuration, Literal(row["Study duration"]), cohorts_graph))
-        if is_valid_value(row["start date"]) and is_valid_value(row["end date"]):
-            g.add((cohort_uri, CMEO_LOCAL.studyStart, Literal(row["start date"]), metadata_graph))
-            g.add((cohort_uri, CMEO_LOCAL.studyEnd, Literal(row["end date"]), metadata_graph))
-        if is_valid_value(row["number of participants"]):
-            g.add((cohort_uri, CMEO_LOCAL.studyParticipants, Literal(normalize_participants(row["number of participants"])), metadata_graph))
-        if is_valid_value(row["ongoing"]):
-            g.add((cohort_uri, CMEO_LOCAL.studyOngoing, Literal(row["ongoing"]), metadata_graph))
-        #if is_valid_value(row["Patient population"]):
-        #    g.add((cohort_uri, CMEO_LOCAL.studyPopulation, Literal(row["Patient population"]), metadata_graph))
-        if is_valid_value(row["study objective"]):
-            g.add((cohort_uri, CMEO_LOCAL.studyObjective, Literal(row["study objective"]), metadata_graph))
+            # Additional metadata fields
+            if is_valid_value(row.get("population location", "")):
+                g.add((cohort_uri, CMEO_LOCAL.populationLocation, Literal(row["population location"]), metadata_graph))
+            if is_valid_value(row.get("language", "")):
+                g.add((cohort_uri, CMEO_LOCAL.language, Literal(row["language"]), metadata_graph))
+            if is_valid_value(row.get("frequency of data collection", "")):
+                g.add((cohort_uri, CMEO_LOCAL.dataCollectionFrequency, Literal(row["frequency of data collection"]), metadata_graph))
+            if is_valid_value(row.get("interventions", "")):
+                g.add((cohort_uri, CMEO_LOCAL.interventions, Literal(row["interventions"]), metadata_graph))
+            # Oct-2025 column, kept verbatim as a cohort-level literal. The sheet's "data access"
+            # and "data available in dec" columns are not stored: DCR profiling is
+            # tracked by the explorer itself.
+            if is_valid_value(row.get("available data types", "")):
+                g.add((cohort_uri, CMEO_LOCAL.availableDataTypes, Literal(str(row["available data types"]).strip()), metadata_graph))
+            if is_valid_value(row.get("study type", "")):
+                # Split study types on '/' and add each as a separate triple
+                study_types = [st.strip() for st in str(row["study type"]).split("/")]
+                for study_type in study_types:
+                    g.add((cohort_uri, CMEO_LOCAL.cohortType, Literal(study_type), metadata_graph))
+            if is_valid_value(row.get("study design", "")):
+                g.add((cohort_uri, CMEO_LOCAL.studyType, Literal(row["study design"]), metadata_graph))
+            #if is_valid_value(row["Study duration"]):
+            #    g.add((cohort_uri, ICARE.studyDuration, Literal(row["Study duration"]), cohorts_graph))
+            if is_valid_value(row.get("start date", "")) and is_valid_value(row.get("end date", "")):
+                g.add((cohort_uri, CMEO_LOCAL.studyStart, Literal(row["start date"]), metadata_graph))
+                g.add((cohort_uri, CMEO_LOCAL.studyEnd, Literal(row["end date"]), metadata_graph))
+            if is_valid_value(row.get("number of participants", "")):
+                g.add((cohort_uri, CMEO_LOCAL.studyParticipants, Literal(normalize_participants(row["number of participants"])), metadata_graph))
+            if is_valid_value(row.get("ongoing", "")):
+                g.add((cohort_uri, CMEO_LOCAL.studyOngoing, Literal(row["ongoing"]), metadata_graph))
+            #if is_valid_value(row["Patient population"]):
+            #    g.add((cohort_uri, CMEO_LOCAL.studyPopulation, Literal(row["Patient population"]), metadata_graph))
+            if is_valid_value(row.get("study objective", "")):
+                g.add((cohort_uri, CMEO_LOCAL.studyObjective, Literal(row["study objective"]), metadata_graph))
             
-        # Handle primary outcome specification
-        if "primary outcome specification" in row and is_valid_value(row["primary outcome specification"]):
-            g.add((cohort_uri, CMEO_LOCAL.primaryOutcomeSpec, Literal(row["primary outcome specification"]), metadata_graph))
+            # Handle primary outcome specification
+            if "primary outcome specification" in row and is_valid_value(row["primary outcome specification"]):
+                g.add((cohort_uri, CMEO_LOCAL.primaryOutcomeSpec, Literal(row["primary outcome specification"]), metadata_graph))
             
-        # Handle secondary outcome specification
-        if "secondary outcome specification" in row and is_valid_value(row["secondary outcome specification"]):
-            g.add((cohort_uri, CMEO_LOCAL.secondaryOutcomeSpec, Literal(row["secondary outcome specification"]), metadata_graph))
+            # Handle secondary outcome specification
+            if "secondary outcome specification" in row and is_valid_value(row["secondary outcome specification"]):
+                g.add((cohort_uri, CMEO_LOCAL.secondaryOutcomeSpec, Literal(row["secondary outcome specification"]), metadata_graph))
             
-        # Handle morbidity
-        if "morbidity" in row and is_valid_value(row["morbidity"]):
-            g.add((cohort_uri, CMEO_LOCAL.morbidity, Literal(row["morbidity"]), metadata_graph))
+            # Handle morbidity
+            if "morbidity" in row and is_valid_value(row["morbidity"]):
+                g.add((cohort_uri, CMEO_LOCAL.morbidity, Literal(row["morbidity"]), metadata_graph))
             
-        # Keep original study name for identifier, normalized for URI
-        original_study_name = str(row["study name"]).strip()
-        study_name = normalize_text(original_study_name)
-        study_uri = URIRef(CMEO_KG + study_name)
-        study_design_execution_uri = URIRef(study_uri + "/study_design_execution")
+            # Keep original study name for identifier, normalized for URI
+            original_study_name = str(row["study name"]).strip()
+            study_name = normalize_text(original_study_name)
+            study_uri = URIRef(CMEO_KG + study_name)
+            study_design_execution_uri = URIRef(study_uri + "/study_design_execution")
         
-        # Study design execution. The explorer's queries anchor on the study design's
-        # dc:identifier (added below); CohortVarLinker's study-context query
-        # (query_builder.build_study_context_query) anchors on the execution's, so
-        # both carry the spreadsheet spelling of the study name.
-        g.add((study_design_execution_uri, RDF.type, OntologyNamespaces.OBI.value.study_design_execution, metadata_graph))
-        g.add((study_design_execution_uri, DC.identifier, Literal(original_study_name, datatype=XSD.string), metadata_graph))
+            # Study design execution. The explorer's queries anchor on the study design's
+            # dc:identifier (added below); CohortVarLinker's study-context query
+            # (query_builder.build_study_context_query) anchors on the execution's, so
+            # both carry the spreadsheet spelling of the study name.
+            g.add((study_design_execution_uri, RDF.type, OntologyNamespaces.OBI.value.study_design_execution, metadata_graph))
+            g.add((study_design_execution_uri, DC.identifier, Literal(original_study_name, datatype=XSD.string), metadata_graph))
         
-        # Create study design and protocol structure
-        study_design_value = row.get("study design", "").lower().strip() if pd.notna(row.get("study design", "")) else None
-        if study_design_value:
-            study_design_value = normalize_text(study_design_value)
-            study_design_uri = URIRef(study_uri + "/" + study_design_value)
-            g.add((study_design_uri, OntologyNamespaces.CMEO.value.has_value, Literal(study_design_value, datatype=XSD.string), metadata_graph))
-            g.add((study_design_uri, DC.identifier, Literal(original_study_name, datatype=XSD.string), metadata_graph))
-            g.add((study_design_uri, RDF.type, study_design_class(study_design_value), metadata_graph))
-            protocol_uri = URIRef(study_uri + "/" + study_design_value + "/protocol")
-            g.add((protocol_uri, RDF.type, OntologyNamespaces.OBI.value.protocol, metadata_graph))
-            g.add((study_design_uri, OntologyNamespaces.RO.value.has_part, protocol_uri, metadata_graph))
-        else:
-            study_design_uri = URIRef(study_uri + "/study_design")
-            protocol_uri = URIRef(study_uri + "/protocol")
-            g.add((protocol_uri, RDF.type, OntologyNamespaces.OBI.value.protocol, metadata_graph))
-            g.add((study_design_uri, RDF.type, OntologyNamespaces.OBI.value.study_design, metadata_graph))
-            g.add((study_design_uri, OntologyNamespaces.RO.value.has_part, protocol_uri, metadata_graph))
-            g.add((study_design_uri, DC.identifier, Literal(original_study_name, datatype=XSD.string), metadata_graph))
+            # Create study design and protocol structure
+            study_design_value = str(row.get("study design", "")).lower().strip() if pd.notna(row.get("study design", "")) else None
+            if study_design_value:
+                study_design_value = normalize_text(study_design_value)
+                study_design_uri = URIRef(study_uri + "/" + study_design_value)
+                g.add((study_design_uri, OntologyNamespaces.CMEO.value.has_value, Literal(study_design_value, datatype=XSD.string), metadata_graph))
+                g.add((study_design_uri, DC.identifier, Literal(original_study_name, datatype=XSD.string), metadata_graph))
+                g.add((study_design_uri, RDF.type, study_design_class(study_design_value), metadata_graph))
+                protocol_uri = URIRef(study_uri + "/" + study_design_value + "/protocol")
+                g.add((protocol_uri, RDF.type, OntologyNamespaces.OBI.value.protocol, metadata_graph))
+                g.add((study_design_uri, OntologyNamespaces.RO.value.has_part, protocol_uri, metadata_graph))
+            else:
+                study_design_uri = URIRef(study_uri + "/study_design")
+                protocol_uri = URIRef(study_uri + "/protocol")
+                g.add((protocol_uri, RDF.type, OntologyNamespaces.OBI.value.protocol, metadata_graph))
+                g.add((study_design_uri, RDF.type, OntologyNamespaces.OBI.value.study_design, metadata_graph))
+                g.add((study_design_uri, OntologyNamespaces.RO.value.has_part, protocol_uri, metadata_graph))
+                g.add((study_design_uri, DC.identifier, Literal(original_study_name, datatype=XSD.string), metadata_graph))
             
-        g.add((study_design_execution_uri, OntologyNamespaces.RO.value.concretizes, study_design_uri, metadata_graph))
-        g.add((study_design_uri, OntologyNamespaces.RO.value.is_concretized_by, study_design_execution_uri, metadata_graph))
+            g.add((study_design_execution_uri, OntologyNamespaces.RO.value.concretizes, study_design_uri, metadata_graph))
+            g.add((study_design_uri, OntologyNamespaces.RO.value.is_concretized_by, study_design_execution_uri, metadata_graph))
         
-        # Create study design variable specification
-        study_design_variable_specification_uri = URIRef(study_uri + "/study_design_variable_specification")
-        g.add((study_design_variable_specification_uri, RDFS.label, Literal("study design variable specification", datatype=XSD.string), metadata_graph))
-        g.add((study_design_variable_specification_uri, RDF.type, OntologyNamespaces.CMEO.value.study_design_variable_specification, metadata_graph))
-        g.add((protocol_uri, OntologyNamespaces.RO.value.has_part, study_design_variable_specification_uri, metadata_graph))
+            # Create study design variable specification
+            study_design_variable_specification_uri = URIRef(study_uri + "/study_design_variable_specification")
+            g.add((study_design_variable_specification_uri, RDFS.label, Literal("study design variable specification", datatype=XSD.string), metadata_graph))
+            g.add((study_design_variable_specification_uri, RDF.type, OntologyNamespaces.CMEO.value.study_design_variable_specification, metadata_graph))
+            g.add((protocol_uri, OntologyNamespaces.RO.value.has_part, study_design_variable_specification_uri, metadata_graph))
         
-        # Duration of observation (Oct-2025 column), same shape as CohortVarLinker's
-        # study_kg.add_study_timing and as the explorer's metadata query reads it.
-        if is_valid_value(row.get("duration of observation", "")):
-            duration_uri = URIRef(study_design_execution_uri + "/duration_of_observation")
-            g.add((duration_uri, RDF.type, OntologyNamespaces.CMEO.value.duration_of_observation, metadata_graph))
-            g.add((duration_uri, OntologyNamespaces.IAO.value.is_about, study_design_execution_uri, metadata_graph))
-            g.add((duration_uri, OntologyNamespaces.CMEO.value.has_value, Literal(str(row["duration of observation"]).strip().lower(), datatype=XSD.string), metadata_graph))
+            # Duration of observation (Oct-2025 column), same shape as CohortVarLinker's
+            # study_kg.add_study_timing and as the explorer's metadata query reads it.
+            if is_valid_value(row.get("duration of observation", "")):
+                duration_uri = URIRef(study_design_execution_uri + "/duration_of_observation")
+                g.add((duration_uri, RDF.type, OntologyNamespaces.CMEO.value.duration_of_observation, metadata_graph))
+                g.add((duration_uri, OntologyNamespaces.IAO.value.is_about, study_design_execution_uri, metadata_graph))
+                g.add((duration_uri, OntologyNamespaces.CMEO.value.has_value, Literal(str(row["duration of observation"]).strip().lower(), datatype=XSD.string), metadata_graph))
 
-        # Remembered for the membership links added after the loop.
-        study_designs[normalize_text(original_study_name)] = study_design_uri
-        if is_valid_value(row.get("part of study", "")):
-            parent_studies[normalize_text(original_study_name)] = [
-                normalize_text(p) for p in str(row["part of study"]).split(";") if p.strip()]
+            # Remembered for the membership links added after the loop.
+            study_designs[normalize_text(original_study_name)] = study_design_uri
+            if is_valid_value(row.get("part of study", "")):
+                parent_studies[normalize_text(original_study_name)] = [
+                    normalize_text(p) for p in str(row["part of study"]).split(";") if p.strip()]
 
-        # Process all metadata fields using unified mapping
-        g = process_all_metadata_fields(g, row, study_design_execution_uri, study_design_uri, study_uri, protocol_uri, metadata_graph)
+            # Process all metadata fields using unified mapping
+            g = process_all_metadata_fields(g, row, study_design_execution_uri, study_design_uri, study_uri, protocol_uri, metadata_graph)
+        except Exception as e:
+            # Reported with the row and study it came from, so the person uploading
+            # can find it in the sheet (row 1 is the header).
+            message = f"Row {_i + 2} ({cohort_id}): {type(e).__name__}: {e}"
+            if problems is None:
+                raise ValueError(message) from e
+            problems.append(message)
         
     # "Part of study": obi:member_of / obi:has_member between the two study design
     # nodes, which is what CohortVarLinker's get_member_studies() walks to treat a
@@ -2867,7 +3087,7 @@ def handle_special_fields(g: Graph, row: pd.Series, study_design_execution_uri: 
         morbidities = str(row["morbidity"]).lower().split(";") if ";" in str(row["morbidity"]) else [str(row["morbidity"]).lower()]
         for morbidity in morbidities:
             morbidity = morbidity.strip()
-            if morbidity:
+            if morbidity and normalize_text(morbidity):
                 dynamic_morbidity_uri = URIRef(output_population_uri + "/morbidity/" + normalize_text(morbidity))
                 g.add((output_population_uri, OntologyNamespaces.RO.value.has_characteristic, dynamic_morbidity_uri, metadata_graph))
                 g.add((dynamic_morbidity_uri, OntologyNamespaces.RO.value.is_characteristic_of, output_population_uri, metadata_graph))
@@ -3027,6 +3247,7 @@ def add_age_group_inclusion_criterion(g: Graph, study_uri: URIRef, inclusion_cri
     """
     if pd.isna(inclusion_criteria_value):
         return g
+    inclusion_criteria_value = str(inclusion_criteria_value)  # a bare number such as 18 is a cell too
     
     age_group_inclusion_criterion_uri = URIRef(study_uri + "/age_group_inclusion_criterion")
     g.add((age_group_inclusion_criterion_uri, RDF.type, OntologyNamespaces.CMEO.value.age_group_inclusion_criterion, metadata_graph))
