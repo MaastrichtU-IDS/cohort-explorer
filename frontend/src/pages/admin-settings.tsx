@@ -648,6 +648,16 @@ function CohortsSheetCard() {
     warnings: string[];
   } | null>(null);
   const inputRef = React.useRef<HTMLInputElement>(null);
+  // The spreadsheet in effect: when it was uploaded, its cohorts and rows.
+  const [current, setCurrent] = useState<{uploaded: string | null; cohorts: number | null; rows: number | null;
+                                          error: string | null} | null>(null);
+  const loadCurrent = () => {
+    fetch(`${apiUrl}/cohorts-metadata-info`, {credentials: 'include'})
+      .then(res => (res.ok ? res.json() : null))
+      .then(data => setCurrent(data))
+      .catch(() => setCurrent(null));
+  };
+  useEffect(loadCurrent, []);
 
   const upload = async () => {
     if (!file) return;
@@ -661,6 +671,7 @@ function CohortsSheetCard() {
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
         setResult({ok: true, message: data.message || 'Uploaded.', problems: [], warnings: data.warnings || []});
+        loadCurrent();
         setFile(null);
         if (inputRef.current) inputRef.current.value = '';
       } else {
@@ -704,6 +715,15 @@ function CohortsSheetCard() {
             Upload
           </button>
         </div>
+        {current && (
+          <p className="text-xs text-base-content/60 mt-2">
+            {current.uploaded
+              ? <>In effect: the spreadsheet uploaded {current.uploaded}
+                  {current.cohorts !== null && <>, with {current.cohorts} cohort{current.cohorts === 1 ? '' : 's'} in {current.rows} row{current.rows === 1 ? '' : 's'}</>}.
+                  {current.error && <span className="text-error"> {current.error}</span>}</>
+              : 'No cohorts spreadsheet has been uploaded yet.'}
+          </p>
+        )}
 
         {result && (
           <div className={`alert ${result.ok ? 'alert-success' : 'alert-error'} mt-4 items-start`}>

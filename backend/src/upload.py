@@ -2396,19 +2396,33 @@ _EMAIL_COLUMNS = ["data provider email address", "study contact person email add
                   "pi email address", "administrator email address"]
 
 
+# Characters str.strip() keeps that are still nothing to a reader (left over
+# from copy-paste): zero-width spaces and joiners, the byte-order mark.
+_INVISIBLE = re.compile("[\u200b\u200c\u200d\u2060\ufeff]")
+
+
+def _cell_text(value: Any) -> str:
+    """A cell's text, "" for an empty, whitespace-only or invisible-only cell."""
+    text = _INVISIBLE.sub("", str(value)).strip()
+    return "" if text.lower() == "nan" else text
+
+
 def _sheet_study_name(row: pd.Series) -> str:
-    name = str(row.get("study name", "")).strip()
-    return "" if name.lower() == "nan" else name
+    return _cell_text(row.get("study name", ""))
+
+
+def _row_has_text(df: pd.DataFrame, row: pd.Series) -> list[str]:
+    """The columns of a row that hold real text."""
+    return [str(c) for c in df.columns if _cell_text(row.get(c, ""))]
 
 
 def check_cohorts_sheet(filepath: str) -> dict[str, Any]:
     """Everything wrong with a cohorts spreadsheet, before anything is replaced.
 
     problems: what stops the upload (the sheet cannot be read, no "study name"
-    column, no cohort at all, two rows for one study, a row the graph cannot be
-    built from). warnings: what goes through but deserves a look (missing
-    optional columns, rows without a study name that hold other text, email
-    cells that are not email addresses, "part of study" naming no study of the
+    column, no cohort at all, two rows for one study, a row with text but no
+    study name, a row the graph cannot be built from). warnings: what goes
+    through but deserves a look (missing optional columns, email cells that are not email addresses, "part of study" naming no study of the
     sheet). Also the cohorts (study names in sheet order) and, when there are
     no problems, the built graph."""
     problems: list[str] = []
@@ -2442,10 +2456,13 @@ def check_cohorts_sheet(filepath: str) -> dict[str, Any]:
         line = int(i) + 2  # row 1 is the header
         name = _sheet_study_name(row)
         if not name:
-            filled = [str(c) for c in df.columns if str(row.get(c, "")).strip() not in ("", "nan")]
+            # Blank, whitespace or formatting only: not a row. Real text without a
+            # study name is a mistake (a name deleted, text pasted one row low).
+            filled = _row_has_text(df, row)
             if filled:
                 shown = ", ".join(filled[:5]) + (" and more" if len(filled) > 5 else "")
-                warnings.append(f"Row {line} has no study name but has text in {shown}; it is skipped.")
+                problems.append(f"Row {line} has no study name but has text in {shown}. Add the study name, "
+                                f"or clear the row.")
             continue
         # Two names that only differ in case or spacing are one study in the graph.
         seen.setdefault(normalize_text(name) or name.lower(), []).append((line, name))
@@ -2486,6 +2503,46 @@ def check_cohorts_sheet(filepath: str) -> dict[str, Any]:
 
 def _day_first(ts: float) -> str:
     return datetime.fromtimestamp(ts).strftime("%d.%m.%Y %H:%M")
+
+
+def _sheet_counts(filepath: str) -> dict[str, Any]:
+    """Of a stored cohorts spreadsheet: its cohorts (distinct study names, in
+    order), and its rows (rows holding any text; one per cohort in a sheet
+    that passed the checks)."""
+    df = read_cohorts_sheet(filepath)
+    if "study name" not in df.columns:
+        return {"names": [], "cohorts": 0, "rows": 0}
+    names: list[str] = []
+    rows = 0
+    for _, row in df.iterrows():
+        if _row_has_text(df, row):
+            rows += 1
+        name = _sheet_study_name(row)
+        if name:
+            names.append(name)
+    names = list(dict.fromkeys(names))
+    return {"names": names, "cohorts": len(names), "rows": rows}
+
+
+@router.get(
+    "/cohorts-metadata-info",
+    name="The cohorts spreadsheet in effect",
+)
+def cohorts_metadata_info(user: Any = Depends(get_current_user)) -> dict[str, Any]:
+    """When the cohorts spreadsheet in effect was uploaded, and how many cohorts
+    and rows it has (for the admin page)."""
+    if user["email"] not in settings.admins_list:
+        raise HTTPException(status_code=403, detail="You need to be admin to perform this action.")
+    if not os.path.exists(COHORTS_METADATA_FILEPATH):
+        return {"uploaded": None, "cohorts": None, "rows": None, "error": None}
+    info: dict[str, Any] = {"uploaded": _day_first(os.path.getmtime(COHORTS_METADATA_FILEPATH)),
+                            "cohorts": None, "rows": None, "error": None}
+    try:
+        counts = _sheet_counts(COHORTS_METADATA_FILEPATH)
+        info.update(cohorts=counts["cohorts"], rows=counts["rows"])
+    except Exception as e:
+        info["error"] = f"The spreadsheet could not be read: {e}"
+    return info
 
 
 @router.post(
@@ -2532,10 +2589,9 @@ def upload_cohorts_metadata(
         if os.path.exists(COHORTS_METADATA_FILEPATH):
             previous["date"] = _day_first(os.path.getmtime(COHORTS_METADATA_FILEPATH))
             try:
-                old = read_cohorts_sheet(COHORTS_METADATA_FILEPATH)
-                names = [n for n in (_sheet_study_name(r) for _, r in old.iterrows()) if n] if "study name" in old.columns else []
-                previous["names"] = list(dict.fromkeys(names))
-                previous["cohorts"] = len(previous["names"])
+                counts = _sheet_counts(COHORTS_METADATA_FILEPATH)
+                previous["names"] = counts["names"]
+                previous["cohorts"] = counts["cohorts"]
             except Exception as e:
                 logging.warning(f"Previous cohorts spreadsheet could not be read: {e}")
 
@@ -2675,7 +2731,7 @@ def cohorts_metadata_file_to_graph(filepath: str, problems: list[str] | None = N
     parent_studies: dict[str, list[str]] = {}  # normalized study name -> normalized "part of study" names
 
     for _i, row in df.iterrows():
-        cohort_id = str(row["study name"]).strip()
+        cohort_id = _sheet_study_name(row)
         # A row without a study name (a stray note or formatting further down the
         # sheet) is not a study; CohortVarLinker's generate_studies_kg skips it too.
         if not cohort_id or cohort_id.lower() == "nan":
@@ -2818,7 +2874,7 @@ def cohorts_metadata_file_to_graph(filepath: str, problems: list[str] | None = N
                 g.add((cohort_uri, CMEO_LOCAL.morbidity, Literal(row["morbidity"]), metadata_graph))
             
             # Keep original study name for identifier, normalized for URI
-            original_study_name = str(row["study name"]).strip()
+            original_study_name = cohort_id
             study_name = normalize_text(original_study_name)
             study_uri = URIRef(CMEO_KG + study_name)
             study_design_execution_uri = URIRef(study_uri + "/study_design_execution")
