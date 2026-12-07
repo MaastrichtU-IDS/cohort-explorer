@@ -1421,6 +1421,35 @@ def set_sharing(cohort: str, body: dict[str, Any], user: Any = Depends(get_curre
     return {"cohort": cohort_id, **_sharing_of(cohort_id)}
 
 
+@router.put("/data-quality/sharing")
+def set_sharing_all(body: dict[str, Any], user: Any = Depends(get_current_user)) -> dict[str, Any]:
+    """Show or hide the data quality tab on the explore page for several cohorts
+    at once: body {"enabled": bool, "cohorts": [ids]}. Each cohort keeps its
+    selection of issue types. Returns every cohort's sharing setting."""
+    _require_admin(user)
+    if not isinstance(body.get("enabled"), bool):
+        raise HTTPException(status_code=422, detail="enabled must be true or false.")
+    cohorts = body.get("cohorts")
+    if not isinstance(cohorts, list) or not all(isinstance(c, str) for c in cohorts):
+        raise HTTPException(status_code=422, detail="cohorts must be a list of cohort ids.")
+    ids = [_known_cohort(c) for c in cohorts]
+    now = datetime.now().isoformat(timespec="seconds")
+    with _sharing_lock:
+        data = _load_sharing()
+        for cohort_id in ids:
+            entry = data.get(cohort_id) or {}
+            if bool(entry.get("enabled")) != body["enabled"]:
+                entry.update(enabled=body["enabled"], updated_at=now, updated_by=user.get("email"))
+                data[cohort_id] = entry
+        path = _sharing_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=1)
+        os.replace(tmp, path)
+    return {"sharing": _load_sharing()}
+
+
 @router.get("/cohort-data-quality/access")
 def cohort_data_quality_access(user: Any = Depends(get_current_user)) -> dict[str, Any]:
     """The cohorts whose issues this user may see on the explore page: shared

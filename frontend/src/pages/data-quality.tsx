@@ -9,7 +9,7 @@
 // the explore page with the cohort's owners, and which types.
 
 import React, {useCallback, useEffect, useMemo, useState} from 'react';
-import {CheckCircle, Play, RefreshCw} from 'react-feather';
+import {CheckCircle, Eye, EyeOff, Play, RefreshCw} from 'react-feather';
 import {useRouter} from 'next/router';
 import {apiUrl} from '@/utils';
 import AdminOnly from '@/components/AdminOnly';
@@ -226,6 +226,45 @@ function DataQualityPage() {
     () => (data?.cohorts || []).filter(c => summaries[c]?.dictionary_file || summaries[c]?.issues),
     [data, summaries]);
 
+  // The cohorts a data quality tab can be shown for (those with a dictionary),
+  // and those it is shown for now.
+  const tabCohorts = useMemo(
+    () => (data?.cohorts || []).filter(c => summaries[c]?.dictionary_file),
+    [data, summaries]);
+  const shownCohorts = useMemo(
+    () => (data?.cohorts || []).filter(c => sharing[c]?.enabled),
+    [data, sharing]);
+  const [bulkSaving, setBulkSaving] = useState(false);
+  const [bulkError, setBulkError] = useState<string | null>(null);
+
+  const setTabForAll = async (enabled: boolean) => {
+    const question = enabled
+      ? `Show the data quality tab on the explore page for all ${tabCohorts.length} cohorts with a dictionary? Each cohort keeps its selection of issue types.`
+      : `Hide the data quality tab on the explore page for all cohorts?`;
+    if (!window.confirm(question)) return;
+    setBulkSaving(true);
+    setBulkError(null);
+    try {
+      const r = await fetch(`${apiUrl}/api/data-quality/sharing`, {
+        method: 'PUT', credentials: 'include',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({enabled, cohorts: enabled ? tabCohorts : shownCohorts}),
+      });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `HTTP ${r.status}`);
+      const d = await r.json();
+      const next: Record<string, Sharing> = {};
+      for (const [c, v] of Object.entries<any>(d.sharing || {})) {
+        next[c] = {enabled: !!v.enabled, types: v.types || (data?.types || []).map(t => t.key),
+                   updated_at: v.updated_at, updated_by: v.updated_by};
+      }
+      setSharing(next);
+    } catch (e: any) {
+      setBulkError(e?.message || 'Could not save');
+    } finally {
+      setBulkSaving(false);
+    }
+  };
+
   const cohortSharing: Sharing = sharing[cohort] || {enabled: false, types: (data?.types || []).map(t => t.key)};
   const conceptStatus = cohort ? data?.sources.concepts.cohorts[cohort] : undefined;
 
@@ -269,6 +308,34 @@ function DataQualityPage() {
         // --- landing: the picker and one card per cohort ---
         <>
           <div className="mb-4">{picker}</div>
+          {/* Which cohorts show a data quality tab on the explore page, and switching it for all. */}
+          <div className="max-w-3xl mx-auto mb-6 rounded-xl border border-base-300 bg-base-100 p-4">
+            <div className="text-sm font-semibold text-center mb-2">
+              Issues tab on the Explore page: shown for {shownCohorts.length} of {tabCohorts.length} cohorts
+            </div>
+            <div className="flex flex-wrap justify-center gap-1.5 mb-3">
+              {shownCohorts.length === 0
+                ? <span className="text-xs text-base-content/60">No cohort shows it.</span>
+                : shownCohorts.map(c => (
+                    <button key={c} className="badge badge-outline badge-md hover:bg-base-200" onClick={() => setCohort(c)}
+                            title={`Open ${c}`}>
+                      {c}
+                    </button>
+                  ))}
+            </div>
+            <div className="flex flex-wrap justify-center gap-3">
+              <button className="btn btn-primary gap-2" disabled={bulkSaving || tabCohorts.every(c => sharing[c]?.enabled)}
+                      onClick={() => setTabForAll(true)}>
+                <Eye size={16} /> Show issues tab for all cohorts
+              </button>
+              <button className="btn btn-outline gap-2" disabled={bulkSaving || shownCohorts.length === 0}
+                      onClick={() => setTabForAll(false)}>
+                <EyeOff size={16} /> Hide issues tab for all cohorts
+              </button>
+              {bulkSaving && <span className="loading loading-spinner loading-sm self-center" />}
+            </div>
+            {bulkError && <div className="text-error text-xs text-center mt-2">{bulkError}</div>}
+          </div>
           {/* Check every cohort, and when that was last done. */}
           <div className="flex flex-col items-center gap-1 mb-6 text-sm">
             {job?.running ? (
