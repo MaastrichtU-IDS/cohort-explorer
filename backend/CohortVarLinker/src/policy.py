@@ -235,10 +235,7 @@ def _decide_with_llm(s: StructuralEvidence, llm: LLMEvidence, tp: TimepointInfo)
     ceiling = _binding_ceiling(s)
     if ceiling is not None and int(ceiling) > int(level):
         level = ceiling
-        if s.extra.get("unit_range_check") == "contradicted":
-            cause = "unit/value-range conflict"
-        else:
-            cause = s.extra.get("unit_relation") or "structural evidence"
+        cause = s.extra.get("unit_relation") or "structural evidence"
         reason = f"{reason} | Capped at {level.to_str()} by {str(cause).replace('_', ' ')}."
 
     return _build_verdict(level, _transformation_for(level, s), reason, tp, extra)

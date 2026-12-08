@@ -12,7 +12,8 @@ from .data_model import (
     MappingType, VariableNode, StatisticalType, 
     ContextMatchType, MappingRelation
 )
-from .vector_db import search_category_by_id, search_in_db, _embed_cache,  _cache_key
+from .vector_db import (search_category_by_id, search_in_db, _embed_cache, _cache_key,
+                        embedding_text, embedding_parts, clean_label_for_embedding)
 from .fuzz_match import FuzzyMatcher
 from .derived_variables import compute_derived_variables
 from .graph_similarity import (
@@ -126,21 +127,27 @@ class NeuroSymbolicMatcher:
 
     def _vector_query(self, node: VariableNode) -> str:
         """Build query text for vector DB search from a VariableNode."""
-        query = clean_label_remove_temporal_context(node.description or node.name)
+        # OEH/OEC use the same builder as the index (vector_db.get_csv_text + embedding_text)
         if self.mapping_mode == MappingType.OEH.value:
-            # query = node.description
-            if node.main_label not in query:
-                query += f", {node.main_label}"
-            for label in node.context_labels:
-                if label not in query:
-                    query += f", {label}"
-        elif self.mapping_mode == MappingType.OEC.value:
-            query = node.main_label
-            for label in node.context_labels:
-                if label not in query:
-                    query += f", {label}"
-      
-        return query
+            return embedding_text([clean_label_for_embedding(node.description or node.name),
+                                   node.main_label, *node.context_labels])
+        if self.mapping_mode == MappingType.OEC.value:
+            if node.main_label:
+                return embedding_text([node.main_label, *node.context_labels])
+            return embedding_text([clean_label_for_embedding(node.description or node.name)])
+        return clean_label_remove_temporal_context(node.description or node.name)
+
+    def _vector_parts(self, node: VariableNode):
+        """MaxSim query parts, built like the index parts (vector_db.get_csv_text +
+        embedding_parts). None in NE mode (single label vector)."""
+        label = clean_label_for_embedding(node.description or node.name)
+        # Unmapped variables carry their label as main_label; the index has no concept for them.
+        concept = node.main_label if node.main_id is not None else None
+        if self.mapping_mode == MappingType.OEH.value:
+            return embedding_parts([label, concept, *node.context_labels])
+        if self.mapping_mode == MappingType.OEC.value:
+            return embedding_parts([concept, *node.context_labels]) if concept else embedding_parts([label])
+        return None
 
     def _label_vector_query(self, node: VariableNode) -> str:
         """Cleaned study label only: used by NE and OEH label channel."""
@@ -279,8 +286,12 @@ class NeuroSymbolicMatcher:
                 self._vector_query(node)
                 for nodes in src_grouped.values() for node in nodes
             })
-            uncached = [t for t in all_query_texts
-                        if _cache_key(self.embed_model.model_name, t) not in _embed_cache]
+            all_query_texts += list({
+                p for nodes in src_grouped.values() for node in nodes
+                for p in (self._vector_parts(node) or [])
+            })
+            uncached = list({t for t in all_query_texts
+                             if _cache_key(self.embed_model.model_name, t) not in _embed_cache})
             if uncached:
                 vectors = self.embed_model.embed_batch(uncached, is_query=True)
                 for text, vec in zip(uncached, vectors):
@@ -357,8 +368,9 @@ class NeuroSymbolicMatcher:
                 graph_tids = {tid for tid, _ in graph_candidates}
                 by_query = {}
                 for node in s_group:
-                    by_query.setdefault(self._vector_query(node), []).append(node)
-                for query, members in by_query.items():
+                    parts = self._vector_parts(node)
+                    by_query.setdefault((self._vector_query(node), tuple(parts or ())), []).append(node)
+                for (query, parts), members in by_query.items():
                     raw_matches = search_in_db(
                         vectordb=self.vector_db,
                         embedding_model=self.embed_model,
@@ -369,6 +381,7 @@ class NeuroSymbolicMatcher:
                         collection_name=self.collection_name,
                         mapping_mode=self.mapping_mode,
                         with_names=not is_ne,
+                        query_parts=list(parts) or None,
                     )
                     if _trace:
                         logger.info(f"[TRACE {sid}]   vector route {[n.name for n in members]} -> "

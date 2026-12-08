@@ -32,6 +32,8 @@ class VariableProfile:
                     composite_code_omop_ids=val('omop_ids'),
                     min_val=val('min_val'),
                     max_val=val('max_val'),
+                    q1=val('q1_val'),
+                    q3=val('q3_val'),
                 )
                 results.append(row.model_dump())
         except Exception as e:
