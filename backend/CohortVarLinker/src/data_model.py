@@ -168,6 +168,8 @@ class Statistics(BaseModel):
     min_val: Optional[float] = Field(default=None, description="Minimum value (stato:minimum_value)")
     max_val: Optional[float] = Field(default=None, description="Maximum value (stato:maximum_value)")
     median: Optional[float] = Field(default=None, description="Median value (stato:median)")
+    q1: Optional[float] = Field(default=None, description="First quartile (stato:first_quartile)")
+    q3: Optional[float] = Field(default=None, description="Third quartile (stato:third_quartile)")
     mode: Optional[Any] = Field(default=None, description="Mode value (stato:mode)")
     iqr: Optional[float] = Field(default=None, description="Interquartile range (stato:interquartile_range)")
     z_score: Optional[float] = Field(default=None, description="Z-score (stato:z_score)")
@@ -1091,6 +1093,8 @@ class VariableProfileRow(BaseModel):
     composite_code_omop_ids: Optional[str] = Field(default=None, description="Pipe-separated composite OMOP IDs")
     min_val: Optional[str] = Field(default=None, description="Minimum value (as string from SPARQL)")
     max_val: Optional[str] = Field(default=None, description="Maximum value (as string from SPARQL)")
+    q1: Optional[str] = Field(default=None, description="First quartile (as string from SPARQL)")
+    q3: Optional[str] = Field(default=None, description="Third quartile (as string from SPARQL)")
     categories_pairs: Optional[str]  = Field(default=None, description="Pipe-separated (original value=label)")
     class Config:
         extra = "allow"

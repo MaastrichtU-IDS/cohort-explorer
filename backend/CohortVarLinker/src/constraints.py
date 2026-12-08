@@ -41,8 +41,6 @@ from .data_model import (
 from .utils import is_absolute_vs_percent_dose
 from .units import (
     compare_units,
-    check_ranges,
-    RANGE_CONTRADICTED,
     EQUIVALENT as UNIT_EQUIVALENT,
     SCALABLE as UNIT_SCALABLE,
     MOLAR_MASS_DEPENDENT as UNIT_MOLAR_MASS_DEPENDENT,
@@ -332,10 +330,6 @@ class Constraint(ABC):
         pass
 
 
-# When a unit/value-range conflict is found: False reports it in the output
-# (unit_range_check, unit_range_note) and keeps the verdict the units imply;
-# True also caps the pair at PARTIAL for manual review.
-RANGE_CONFLICT_CAPS_VERDICT = False
 
 
 def _unit_code(node: VariableNode, graph) -> Optional[str]:
@@ -425,36 +419,8 @@ class ContinuousHandler:
                     units_same, units_differ = True, False
             unit_info["unit_relation"] = unit_cmp.relation if unit_cmp else UNIT_EQUIVALENT
 
-            # Whatever factor the units claim (x1 included) must fit the value
-            # ranges both dictionaries recorded. A hemoglobin "g/dL" running
-            # 75-178 is g/L whatever its label says. The conflict is always
-            # reported; it lowers the verdict only when RANGE_CONFLICT_CAPS_VERDICT
-            # is on (off while evaluating against ground truth that followed
-            # the dictionary labels).
-            if units_same:
-                factor = 1.0
-            elif unit_cmp is not None and unit_cmp.relation == UNIT_SCALABLE:
-                factor = unit_cmp.factor
-            else:
-                factor = None
-            s_min, s_max, t_min, t_max = RangeHelper.get_minmax(ctx)
-            range_check = check_ranges(factor, s_min, s_max, t_min, t_max)
-            unit_info["unit_range_check"] = range_check
-            if range_check == RANGE_CONTRADICTED:
-                claim = "are the same" if factor == 1.0 else f"differ by x{factor:g}"
-                note = (f"Units ({src_unit} vs {tgt_unit}) {claim}, but the recorded value ranges "
-                        f"[{s_min}, {s_max}] and [{t_min}, {t_max}] do not fit that; "
-                        f"probable unit annotation error.")
-                unit_info["unit_range_note"] = note
-                if RANGE_CONFLICT_CAPS_VERDICT:
-                    ctx.set_result(
-                        level=MatchLevel.PARTIAL,
-                        reason=note,
-                        extra_details={**unit_info,
-                                       "transformation": TransformationType.MANUAL_REVIEW,
-                                       "level_ceiling": MatchLevel.PARTIAL},
-                    )
-                    return
+            # Whether the values support the verdict is checked after matching,
+            # from the EDA quartiles (src/distribution_check.py).
 
         # Case 2: Same units. PENDING is 0, so test for None rather than truth.
         if units_same and ctx.context_match_type is not None:

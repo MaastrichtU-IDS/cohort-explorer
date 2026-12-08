@@ -1194,6 +1194,22 @@ def _build_system_prompt(
     return final_prompt
 
 
+def _first_verdict_object(text: str) -> Optional[dict]:
+    """First JSON object in `text` that carries a verdict. Some models wrap the
+    answer in an extra brace ('{{"status_code": 4, ...}'), which json.loads rejects."""
+    dec = json.JSONDecoder()
+    for i, ch in enumerate(text):
+        if ch != "{":
+            continue
+        try:
+            d, _ = dec.raw_decode(text, i)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(d, dict) and ("status_code" in d or "status" in d):
+            return d
+    return None
+
+
 def _parse_single(text: str) -> Tuple[Optional[bool], str, float, str]:
     if not text:
         return (None, ContextMatchType.PENDING.value, 0.0, "empty_response")
@@ -1211,7 +1227,9 @@ def _parse_single(text: str) -> Tuple[Optional[bool], str, float, str]:
     try:
         d = json.loads(text)
     except json.JSONDecodeError:
-        return (None, ContextMatchType.PENDING.value, 0.0, "json_parse_fail")
+        d = _first_verdict_object(text)
+        if d is None:
+            return (None, ContextMatchType.PENDING.value, 0.0, "json_parse_fail")
     if not isinstance(d, dict):
         return (None, ContextMatchType.PENDING.value, 0.0, "json_not_an_object")
 
@@ -1362,7 +1380,7 @@ class LLMConceptMatcher:
     _study_context: str = field(default="", repr=False)
 
      # Deterministic generation parameters
-    max_tokens: int = 4096
+    max_tokens: int = settings.LLM_MAX_TOKENS
     temperature: float = 0.0 # 0.0
     top_p: float = 1.0  # 1.0
     top_k: int = 0  # 0 = disabled/default for OpenRouter; omit for Gemini if 0
@@ -1499,6 +1517,20 @@ class LLMConceptMatcher:
             return "litellm"
         return "openrouter"
 
+    @staticmethod
+    def _openrouter_provider(api_model: str) -> Dict[str, Any]:
+        """OpenRouter provider routing.
+
+        gpt-oss is released with native MXFP4 weights, so it is pinned to one
+        fp4 provider that returns logprobs (CoreWeave), with no fallback, so a
+        whole run is served by the same deployment. Other models keep bf16.
+        """
+        if "gpt-oss" in api_model.lower():
+            return {"order": ["coreweave/fp4"], "allow_fallbacks": False}
+        if api_model.lower().startswith("mistralai/"):
+            return {"order": ["mistral"], "allow_fallbacks": False}
+        return {"quantizations": ["bf16"]}
+
     def _openrouter_generation_params(self) -> Dict[str, Any]:
         params = {
            
@@ -1551,7 +1583,7 @@ class LLMConceptMatcher:
 
     def _fireworks_generation_params(self) -> Dict[str, Any]:
         params = {
-            "reasoning_effort":"high",
+            "reasoning_effort": settings.LLM_REASONING_EFFORT,
             # "reasoning_history": "preserved",
             "max_tokens": self.max_tokens,
             "temperature": self.temperature,
@@ -1577,7 +1609,8 @@ class LLMConceptMatcher:
             "presence_penalty": self.presence_penalty,
             "frequency_penalty": self.frequency_penalty,
             "thinking_config": types.ThinkingConfig(
-                thinking_level="high"
+                # Gemini has no "xhigh"; its highest level is "high".
+                thinking_level="high" if settings.LLM_REASONING_EFFORT == "xhigh" else settings.LLM_REASONING_EFFORT
             ),
 
             # "response_logprobs":True,
@@ -1604,6 +1637,7 @@ class LLMConceptMatcher:
 
     def _generation_fingerprint(self) -> str:
         cfg = {
+            "reasoning_effort": settings.LLM_REASONING_EFFORT,
             "max_tokens": self.max_tokens,
             "temperature": self.temperature,
             "top_p": self.top_p,
@@ -1670,7 +1704,7 @@ class LLMConceptMatcher:
                         {"role": "system", "content": sys_prompt},
                         {"role": "user", "content": prompt},
                     ],
-                    "reasoning": {"effort": "high"},
+                    "reasoning": {"effort": settings.LLM_REASONING_EFFORT},
                     # "verbosity": "low",
                     # "reasoning": {
                     #     "effort": "medium"
@@ -1678,11 +1712,7 @@ class LLMConceptMatcher:
                     # "provider": {
                     #     "require_parameters": True
                     # },
-                    "provider": {
-                        "quantizations": [
-                        "bf16"
-                        ]
-                    },
+                    "provider": self._openrouter_provider(api_model),
                      "logprobs": True,
                     "top_logprobs": 10,
                     **self._openrouter_generation_params(),
@@ -1690,7 +1720,9 @@ class LLMConceptMatcher:
 
                 # Use JSON mode on first attempt only.
                 # If a routed provider rejects JSON mode, retry free-form and parse with regex.
-                if not force_freeform:
+                # gpt-oss: schema-constrained decoding skips its reasoning channel
+                # (0 reasoning tokens on CoreWeave), so it always runs free-form.
+                if not force_freeform and "gpt-oss" not in api_model.lower():
                     # kwargs["response_format"] = {
                     #     "type": "json_object"
                     # }
@@ -1718,16 +1750,13 @@ class LLMConceptMatcher:
                         {"role": "system", "content": sys_prompt},
                         {"role": "user", "content": prompt},
                     ],
-                    **self._fireworks_generation_params(),
-                }
-                # Only when configured: a reasoning_effort the model group does
-                # not accept is a 400 on every call (see settings).
-                if settings.LITELLM_REASONING_EFFORT:
-                    kwargs["extra_body"] = {
-                        "reasoning_effort": settings.LITELLM_REASONING_EFFORT,
+                     "extra_body": {
+                        "reasoning_effort": settings.LLM_REASONING_EFFORT,
                         "allowed_openai_params": ["reasoning_effort"],
                         "drop_params": True,
-                    }
+                    },
+                    **self._fireworks_generation_params(),
+                }
                 if not force_freeform:
                     kwargs["response_format"] = {"type": "json_schema",
                         "json_schema": {"name": "HarmonizationVerdict", "schema": VERDICT_JSON_SCHEMA}}
