@@ -135,8 +135,9 @@ def dictionary_issues(cohort: str, index: dict[str, Any]) -> list[dict[str, Any]
             low = _range_number(re.sub(r"^(\d+)\.0+$", r"\1", _blank(norm.get("MIN")) or ""))
             kind = _cannot_be_negative(units)
             if kind and low is not None and low < 0:
-                issues.append(_issue(cohort, "syntax.negative_min", variable, row_no,
-                                     f"MIN is {_range_fmt(low)}, but '{units}' measures {kind}, which cannot be negative."))
+                issues.append(_issue(cohort, "syntax.impossible_range", variable, row_no,
+                                     f"MIN is {_range_fmt(low)}, but '{units}' measures {kind}, which cannot be negative.",
+                                     blocks_upload=False))
 
         if vartype in ("INT", "FLOAT"):
             bad = [c for c in missing if _number(c) is None or (vartype == "INT" and not float(_number(c)).is_integer())]

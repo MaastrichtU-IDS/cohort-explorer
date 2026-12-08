@@ -734,7 +734,7 @@ def _check_declared_range_and_missing(row: pd.Series, columns: Any, vartype: str
         if low is not None and high is not None and low > high:
             out.append(f"MIN {_range_fmt(low)} is above MAX {_range_fmt(high)}.")
         # A negative MIN for a quantity that cannot be negative is reported on
-        # the Data Quality Dashboard only (dq_extended, syntax.negative_min):
+        # the Data Quality Dashboard only (dq_extended, still S6):
         # the framework's S6 compares with a per-concept hard-limit table, which
         # the unit-based lower limit only stands in for, so it does not block.
     elif vartype == "DATETIME":

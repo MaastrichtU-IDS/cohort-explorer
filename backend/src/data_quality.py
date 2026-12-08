@@ -89,8 +89,7 @@ ISSUE_TYPES: dict[str, tuple[str, str, str, Optional[str]]] = {
     "syntax.category_format": ("syntax", "Malformed categories", "Categories without '=', without the '|' separator, or not parseable.", "S5"),
     "syntax.repeated_category_code": ("syntax", "Repeated category code", "One code is declared twice in the same categorical cell.", "S5"),
     "syntax.empty_category_label": ("syntax", "Empty category label", "A category has a code but no label.", "S5"),
-    "syntax.impossible_range": ("syntax", "Impossible declared range", "MIN is above MAX.", "S6"),
-    "syntax.negative_min": ("syntax", "Range below zero", "MIN is negative for a quantity that cannot be, such as a concentration or a length (judged from UNITS). A warning: it does not block an upload.", "S6"),
+    "syntax.impossible_range": ("syntax", "Impossible declared range", "MIN is above MAX, or the range goes below zero for a quantity that cannot, such as a concentration or a length (judged from UNITS; this part does not block an upload).", "S6"),
     "syntax.undeclared_sentinel": ("syntax", "Undeclared missing code in dictionary", "MISSING is empty, but a category or the MIN or MAX looks like a missing code.", "S7"),
     "syntax.missing_code_collision": ("syntax", "Missing code collides", "A declared missing code is also a category code, so it cannot be told apart from that category.", "S7"),
     "syntax.orphan_concept": ("syntax", "Orphan concept annotation", "Category, unit, visit or additional-context concepts on a row without the categories, unit, visit or variable concept they describe.", "S8"),
@@ -151,8 +150,7 @@ EXAMPLES: dict[str, str] = {
     "syntax.category_format": "'0=no,1=yes' → '0=no|1=yes'; 'yes|1=no' (one entry without '=').",
     "syntax.repeated_category_code": "'1=yes|1=no' → '1=yes|2=no'.",
     "syntax.empty_category_label": "'1=yes|2=' → '1=yes|2=no'.",
-    "syntax.impossible_range": "MIN 10 and MAX 5.",
-    "syntax.negative_min": "A concentration in g/L with MIN -0.06.",
+    "syntax.impossible_range": "MIN 10 and MAX 5; a concentration in g/L with MIN -0.06.",
     "syntax.missing_code_collision": "MISSING 9 with categories '1=yes|2=no|9=unknown'.",
     "syntax.orphan_concept": "UNIT CONCEPT CODE 'ucum:mg/dL' on a row whose UNITS is empty.",
     "syntax.concept_count_mismatch": "Three categories but two CATEGORICAL VALUE OMOP IDs.",
@@ -241,13 +239,12 @@ TYPE_LEVELS: dict[str, str] = {
     "syntax.unit_not_recognised": "low",
     "syntax.missing_code_type": "moderate",
     "syntax.undeclared_sentinel": "moderate",
-    "syntax.negative_min": "moderate",
 }
 LEVEL_RANK = {"high": 0, "moderate": 1, "low": 2}
 
 # Dictionary problems found on the dashboard only (dq_extended), not by the
 # upload validation, so they do not block an upload.
-NON_BLOCKING_TYPES = {"syntax.units_on_non_numeric", "syntax.unit_not_recognised", "syntax.negative_min",
+NON_BLOCKING_TYPES = {"syntax.units_on_non_numeric", "syntax.unit_not_recognised",
                       "syntax.missing_code_type", "syntax.undeclared_sentinel"}
 
 # Shown on the page only when a cohort has some: catch-alls and problems with
@@ -1375,7 +1372,9 @@ def _collect_all() -> dict[str, Any]:
             issue["level"] = TYPE_LEVELS.get(issue["type"], "moderate")
             issue["level_rank"] = LEVEL_RANK[issue["level"]]
         # A dictionary syntax issue is one the upload validation rejects.
-        issue["blocks_upload"] = category == "syntax" and issue["type"] not in NON_BLOCKING_TYPES
+        # A finding may say it does not block though its type does (S6's negative MIN).
+        issue["blocks_upload"] = (category == "syntax" and issue["type"] not in NON_BLOCKING_TYPES
+                                  and issue.get("blocks_upload", True) is not False)
     issues.sort(key=lambda i: (order[i["type"]], i["level_rank"] if i["level_rank"] is not None else 0,
                                i["cohort"], (i.get("variable") or "").lower(), i.get("row") or 0))
 
