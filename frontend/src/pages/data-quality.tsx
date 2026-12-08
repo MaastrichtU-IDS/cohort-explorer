@@ -144,6 +144,8 @@ function DataQualityPage() {
   const [job, setJob] = useState<ConceptJob | null>(null);
   const [jobError, setJobError] = useState<string | null>(null);
   const [sharing, setSharing] = useState<Record<string, Sharing>>({});
+  // A newer set of issues is being gathered in the background: re-ask now and then.
+  const updating = !!data?.updating;
 
   // The cohort lives in the URL, so a card opens it, the back button returns to
   // the cards, and a cohort's view can be linked to.
@@ -154,8 +156,15 @@ function DataQualityPage() {
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
+    let retrying = false;
     try {
       const r = await fetch(`${apiUrl}/api/data-quality/issues`, {credentials: 'include'});
+      // 202: the issues are being gathered for the first time; ask again shortly.
+      if (r.status === 202) {
+        retrying = true;
+        setTimeout(() => load(), 5000);
+        return;
+      }
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `HTTP ${r.status}`);
       const payload: Payload = await r.json();
       setData(payload);
@@ -169,11 +178,17 @@ function DataQualityPage() {
     } catch (e: any) {
       setError(e?.message || 'Could not load the data issues');
     } finally {
-      setLoading(false);
+      if (!retrying) setLoading(false);
     }
   }, []);
 
   useEffect(() => { load(); }, [load]);
+
+  useEffect(() => {
+    if (!updating) return;
+    const timer = setTimeout(() => load(), 15000);
+    return () => clearTimeout(timer);
+  }, [updating, load]);
 
   // While a concept check runs, follow it, and reload the issues when it ends.
   useEffect(() => {
@@ -380,6 +395,12 @@ function DataQualityPage() {
       )}
 
       {error && <div className="alert alert-error mb-4 text-sm">{error}</div>}
+      {updating && data && (
+        <div className="text-xs text-base-content/70 text-center mb-3 flex items-center justify-center gap-2">
+          <span className="loading loading-spinner loading-xs" />
+          Showing the issues gathered {fmtDayFirst(data.generated_at)}; newer ones are being gathered and will appear by themselves.
+        </div>
+      )}
 
       {loading && !data ? (
         <div className="flex items-center justify-center gap-3 text-base-content/70 py-8">

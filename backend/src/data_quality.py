@@ -1115,7 +1115,7 @@ def get_data_quality_issues(user: Any = Depends(get_current_user)) -> dict[str, 
     carrying its cohort, type, variable where there is one, and message; and
     each cohort's sharing setting for the explore page."""
     _require_admin(user)
-    payload = _stored_payload()
+    payload = _stored_payload_or_202()
     payload["sharing"] = _load_sharing()
     return payload
 
@@ -1221,42 +1221,93 @@ def _payload_signature() -> str:
     return hashlib.sha256("#".join(parts).encode()).hexdigest()
 
 
+class PayloadBuilding(Exception):
+    """No payload has been stored yet and one is being built."""
+
+
+_build_state = {"running": False}
+_build_state_lock = threading.Lock()
+
+
+def _build_payload_in_background() -> None:
+    """Build the payload in a thread of this worker, unless this worker is
+    already building one. Across workers a file lock keeps it to one build at a
+    time; a worker that gets the lock after another's build finds it done."""
+    with _build_state_lock:
+        if _build_state["running"]:
+            return
+        _build_state["running"] = True
+
+    def run() -> None:
+        import fcntl
+        try:
+            lock_path = _payload_path() + ".lock"
+            os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+            with open(lock_path, "w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                try:
+                    signature = _payload_signature()
+                    if _read_stored_payload(signature) is None:
+                        generation = _mtime(_generation_path())
+                        if _seen_generation["value"] not in (None, generation):
+                            _clear_local_caches()  # a full check started since this worker last built
+                        _seen_generation["value"] = generation
+                        started = datetime.now()
+                        payload = _collect_all()
+                        _write_json_file(_payload_path(), {"signature": signature, "payload": payload})
+                        with _payload_memory_lock:
+                            _payload_memory.update(signature=signature, payload=payload)
+                        logger.warning("data quality: payload rebuilt in %.0f s",
+                                       (datetime.now() - started).total_seconds())
+                finally:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+        except Exception:
+            logger.exception("data quality: building the payload failed")
+        finally:
+            with _build_state_lock:
+                _build_state["running"] = False
+
+    threading.Thread(target=run, daemon=True).start()
+
+
 def _stored_payload() -> dict[str, Any]:
-    """The dashboard's payload: from this worker's memory, else the copy on
-    disk, else built now and stored for the other workers. The parts that
-    change by the minute (the concept job, the last full check) are read fresh."""
+    """The dashboard's payload, never built while a request waits (a full
+    build can outlast the proxy's patience): from this worker's memory or the
+    copy on disk when they match what the checks read now; otherwise the last
+    stored copy, marked "updating", while a new one is built in the background;
+    with no copy at all, PayloadBuilding. The parts that change by the minute
+    (the concept job, the last full check) are read fresh."""
     signature = _payload_signature()
     payload = None
+    updating = False
     with _payload_memory_lock:
         if _payload_memory["signature"] == signature:
             payload = _payload_memory["payload"]
     if payload is None:
         payload = _read_stored_payload(signature)
     if payload is None:
-        import fcntl
-        lock_path = _payload_path() + ".lock"
-        os.makedirs(os.path.dirname(lock_path), exist_ok=True)
-        with open(lock_path, "w") as lock:
-            # One worker builds; the others wait here, then read its copy.
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            try:
-                payload = _read_stored_payload(signature)
-                if payload is None:
-                    generation = _mtime(_generation_path())
-                    if _seen_generation["value"] not in (None, generation):
-                        _clear_local_caches()  # a full check started since this worker last built
-                    _seen_generation["value"] = generation
-                    payload = _collect_all()
-                    _write_json_file(_payload_path(), {"signature": signature, "payload": payload})
-            finally:
-                fcntl.flock(lock, fcntl.LOCK_UN)
+        _build_payload_in_background()
+        updating = True
         with _payload_memory_lock:
-            _payload_memory.update(signature=signature, payload=payload)
+            payload = _payload_memory["payload"]
+        if payload is None:
+            stored = _read_json_file(_payload_path())
+            payload = stored.get("payload") if isinstance(stored.get("payload"), dict) else None
+        if payload is None:
+            raise PayloadBuilding()
     out = dict(payload)
+    out["updating"] = updating
     out["sources"] = {**payload["sources"],
                       "concepts": {**payload["sources"]["concepts"], "job": _read_job()},
                       "last_full_check": _read_json_file(_last_full_check_path()) or None}
     return out
+
+
+def _stored_payload_or_202() -> dict[str, Any]:
+    try:
+        return _stored_payload()
+    except PayloadBuilding:
+        raise HTTPException(status_code=202, detail="The data quality issues are being gathered; try again shortly.")
 
 
 def _read_stored_payload(signature: str) -> Optional[dict[str, Any]]:
@@ -1574,13 +1625,14 @@ def cohort_data_quality(cohort: str, user: Any = Depends(get_current_user)) -> d
         raise HTTPException(status_code=403, detail="Only admins and this cohort's owners can see its data quality issues, once they are shared.")
     sharing = _sharing_of(cohort_id)
     allowed = set(sharing["types"])
-    full = _stored_payload()
+    full = _stored_payload_or_202()
     issues = [i for i in full["issues"] if i["cohort"] == cohort_id and i["type"] in allowed]
     variables = {i["variable"].strip().lower() for i in issues if i.get("variable")}
     summary = dict(full["cohort_summary"].get(cohort_id) or {})
     summary.update(issues=len(issues), variables_with_issues=len(variables))
     return {
         "generated_at": full["generated_at"],
+        "updating": full.get("updating", False),
         "cohort": cohort_id,
         "cohorts": [cohort_id],
         "cohorts_with_profiling": [c for c in full["cohorts_with_profiling"] if c == cohort_id],

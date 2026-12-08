@@ -161,6 +161,9 @@ export interface FullCheck {
 
 export interface Payload {
   generated_at: string;
+  // True while a newer set of issues is being gathered in the background;
+  // these are the last stored ones until then.
+  updating?: boolean;
   // The explore-page payload names its one cohort.
   cohort?: string;
   cohorts: string[];
@@ -895,14 +898,24 @@ export function ExploreDataQualityTab({cohort}: {cohort: string}) {
       return () => { live = false; };
     }
     setData(null);
-    fetch(`${apiUrl}/api/cohort-data-quality/${encodeURIComponent(cohort)}`, {credentials: 'include'})
-      .then(async r => {
-        if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `HTTP ${r.status}`);
-        return r.json();
-      })
-      .then(d => { exploreTabResults.set(cohort, d); if (live) setData(d); })
-      .catch(e => { if (live) setError(e?.message || 'Could not load the data quality issues'); });
-    return () => { live = false; };
+    // 202: the issues are being gathered for the first time; ask again shortly.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const get = () => {
+      fetch(`${apiUrl}/api/cohort-data-quality/${encodeURIComponent(cohort)}`, {credentials: 'include'})
+        .then(async r => {
+          if (r.status === 202) { if (live) timer = setTimeout(get, 5000); return null; }
+          if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `HTTP ${r.status}`);
+          return r.json();
+        })
+        .then(d => {
+          if (!d) return;
+          if (!d.updating) exploreTabResults.set(cohort, d);
+          if (live) setData(d);
+        })
+        .catch(e => { if (live) setError(e?.message || 'Could not load the data quality issues'); });
+    };
+    get();
+    return () => { live = false; if (timer) clearTimeout(timer); };
   }, [cohort]);
 
   return (
