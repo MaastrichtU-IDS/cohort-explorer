@@ -9,7 +9,7 @@
 // the explore page with the cohort's owners, and which types.
 
 import React, {useCallback, useEffect, useMemo, useState} from 'react';
-import {CheckCircle, Eye, EyeOff, Play, RefreshCw} from 'react-feather';
+import {CheckCircle, Eye, EyeOff, Play, RefreshCw, Search} from 'react-feather';
 import {useRouter} from 'next/router';
 import {apiUrl} from '@/utils';
 import AdminOnly from '@/components/AdminOnly';
@@ -282,21 +282,102 @@ function DataQualityPage() {
     </label>
   );
 
+  // One cohort's issues tab on the explore page, switched from its card.
+  const [cardSaving, setCardSaving] = useState<string | null>(null);
+  const toggleCohortTab = async (c: string) => {
+    const enabled = !sharing[c]?.enabled;
+    setCardSaving(c);
+    setBulkError(null);
+    try {
+      const r = await fetch(`${apiUrl}/api/data-quality/sharing/${encodeURIComponent(c)}`, {
+        method: 'PUT', credentials: 'include',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({enabled}),
+      });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `HTTP ${r.status}`);
+      const d = await r.json();
+      setSharing(prev => ({...prev, [c]: {enabled: !!d.enabled, types: d.types || [],
+                                           updated_at: d.updated_at, updated_by: d.updated_by}}));
+    } catch (e: any) {
+      setBulkError(`${c}: ${e?.message || 'could not save'}`);
+    } finally {
+      setCardSaving(null);
+    }
+  };
+
+  // Landing: find and sort the cards.
+  const [query, setQuery] = useState('');
+  const [sortBy, setSortBy] = useState<'name' | 'issues' | 'updated'>('name');
+  const visibleCards = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const list = cardCohorts.filter(c => !q || c.toLowerCase().includes(q));
+    if (sortBy === 'issues') list.sort((a, b) => (summaries[b]?.variables_with_issues || 0) - (summaries[a]?.variables_with_issues || 0));
+    else if (sortBy === 'updated') list.sort((a, b) => String(summaries[b]?.dictionary_uploaded_at || '').localeCompare(String(summaries[a]?.dictionary_uploaded_at || '')));
+    else list.sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+    return list;
+  }, [cardCohorts, summaries, query, sortBy]);
+
+  const last = data?.sources.last_full_check;
+  const lastCheckLine = last?.finished_at ? (
+    <>
+      Last full check {fmtDayFirst(last.finished_at)}
+      {last.by && ` by ${last.by}`}
+      {` · ${last.completed ?? 0} of ${last.cohorts ?? 0} cohorts with a dictionary checked`}
+      {last.started_at && (() => {
+        const minutes = Math.round((new Date(last.finished_at!).getTime() - new Date(last.started_at!).getTime()) / 60000);
+        return ` · took ${minutes < 1 ? 'under a minute' : `${minutes} min`}`;
+      })()}
+      {last.error && <span className="text-error"> · stopped: {last.error}</span>}
+    </>
+  ) : 'No full check of all cohorts has been run yet.';
+
   return (
     <div className="container mx-auto p-6 max-w-[90rem]">
-      <div className="relative mb-4">
-        <h1 className="text-3xl font-bold text-center">
-          {/* Back to the dashboard's home, the cohort cards. */}
-          <button className="hover:underline underline-offset-4" onClick={() => setCohort('')} title="Back to all cohorts">
-            Data Quality Dashboard
-          </button>
-        </h1>
-        <div className="absolute right-0 top-1/2 -translate-y-1/2">
-          <button className="btn btn-ghost btn-sm" onClick={load} title="Refresh">
-            <RefreshCw size={16} />
-          </button>
+      {!cohort ? (
+        // Landing header: title and the check's status on the left, the page's actions on the right.
+        <header className="flex flex-wrap items-end justify-between gap-4 mb-5 max-w-[78rem] mx-auto">
+          <div className="flex flex-col gap-1">
+            <h1 className="text-3xl font-bold">Data Quality Dashboard</h1>
+            {data && (
+              <p className="text-sm text-base-content/70">
+                {tabCohorts.length} cohorts with a dictionary · {lastCheckLine}
+              </p>
+            )}
+            {jobError && <p className="text-error text-xs">{jobError}</p>}
+          </div>
+          <div className="flex items-center gap-2">
+            <button className="btn btn-outline btn-square" onClick={load} title="Refresh" aria-label="Refresh">
+              <RefreshCw size={16} />
+            </button>
+            {job?.running ? (
+              <span className="flex items-center gap-2 text-sm text-base-content/80 px-2">
+                <span className="loading loading-spinner loading-sm" />
+                {job.full
+                  ? <>Checking: {job.current || '…'} ({job.done} of {job.total})</>
+                  : <>Concept check of {job.current || '…'} running</>}
+              </span>
+            ) : (
+              <button className="btn btn-primary gap-2" onClick={runFullCheck} disabled={!data}>
+                <CheckCircle size={16} /> Check all cohorts
+              </button>
+            )}
+          </div>
+        </header>
+      ) : (
+        <div className="relative mb-4">
+          <h1 className="text-3xl font-bold text-center">
+            {/* Back to the dashboard's home, the cohort cards. */}
+            <button className="hover:underline underline-offset-4" onClick={() => setCohort('')} title="Back to all cohorts">
+              Data Quality Dashboard
+            </button>
+          </h1>
+          <div className="absolute right-0 top-1/2 -translate-y-1/2">
+            <button className="btn btn-ghost btn-sm" onClick={load} title="Refresh">
+              <RefreshCw size={16} />
+            </button>
+          </div>
         </div>
-      </div>
+      )}
 
       {error && <div className="alert alert-error mb-4 text-sm">{error}</div>}
 
@@ -305,94 +386,89 @@ function DataQualityPage() {
           <span className="loading loading-spinner loading-md" /> <span>Gathering the issues…</span>
         </div>
       ) : !data ? null : !cohort ? (
-        // --- landing: the picker and one card per cohort ---
-        <>
-          <div className="mb-4">{picker}</div>
-          {/* Which cohorts show a data quality tab on the explore page, and switching it for all. */}
-          <div className="max-w-3xl mx-auto mb-6 rounded-xl border border-base-300 bg-base-100 p-4">
-            <div className="text-sm font-semibold text-center mb-2">
-              Issues tab on the Explore page: shown for {shownCohorts.length} of {tabCohorts.length} cohorts
-            </div>
-            <div className="flex flex-wrap justify-center gap-1.5 mb-3">
-              {shownCohorts.length === 0
-                ? <span className="text-xs text-base-content/60">No cohort shows it.</span>
-                : shownCohorts.map(c => (
-                    <button key={c} className="badge badge-outline badge-md hover:bg-base-200" onClick={() => setCohort(c)}
-                            title={`Open ${c}`}>
-                      {c}
-                    </button>
-                  ))}
-            </div>
-            <div className="flex flex-wrap justify-center gap-3">
-              <button className="btn btn-primary gap-2" disabled={bulkSaving || tabCohorts.every(c => sharing[c]?.enabled)}
-                      onClick={() => setTabForAll(true)}>
-                <Eye size={16} /> Show issues tab for all cohorts
-              </button>
-              <button className="btn btn-outline gap-2" disabled={bulkSaving || shownCohorts.length === 0}
-                      onClick={() => setTabForAll(false)}>
-                <EyeOff size={16} /> Hide issues tab for all cohorts
-              </button>
-              {bulkSaving && <span className="loading loading-spinner loading-sm self-center" />}
-            </div>
-            {bulkError && <div className="text-error text-xs text-center mt-2">{bulkError}</div>}
-          </div>
-          {/* Check every cohort, and when that was last done. */}
-          <div className="flex flex-col items-center gap-1 mb-6 text-sm">
-            {job?.running ? (
-              <div className="flex items-center gap-2 text-base-content/80">
-                <span className="loading loading-spinner loading-sm" />
-                {job.full
-                  ? <>Checking all cohorts: {job.current || '…'} ({job.done} of {job.total})</>
-                  : <>A concept check of {job.current || '…'} is running</>}
+        // --- landing: one toolbar, then one card per cohort ---
+        <div className="max-w-[78rem] mx-auto flex flex-col gap-5">
+          <section className="flex flex-wrap items-center gap-3 rounded-xl border border-base-300 bg-base-100 p-3">
+            <label className="input input-bordered flex items-center gap-2 flex-1 min-w-[16rem]">
+              <Search size={16} className="opacity-60" aria-hidden="true" />
+              <span className="sr-only">Find a cohort</span>
+              <input type="search" className="grow" placeholder="Find a cohort…" value={query}
+                     onChange={e => setQuery(e.target.value)}
+                     onKeyDown={e => { if (e.key === 'Enter' && visibleCards.length === 1) setCohort(visibleCards[0]); }} />
+            </label>
+            <label className="flex items-center gap-2 text-sm text-base-content/70">
+              Sort
+              <select className="select select-bordered" value={sortBy}
+                      onChange={e => setSortBy(e.target.value as 'name' | 'issues' | 'updated')}>
+                <option value="name">Name</option>
+                <option value="issues">Most variables with issues</option>
+                <option value="updated">Dictionary updated</option>
+              </select>
+            </label>
+            <div className="flex flex-wrap items-center gap-3 ml-auto lg:pl-3 lg:border-l border-base-300">
+              <div className="flex flex-col">
+                <span className="text-xs font-semibold">Issues tab on the Explore page</span>
+                <span className="text-xs text-base-content/70">Shown for {shownCohorts.length} of {tabCohorts.length} cohorts</span>
               </div>
-            ) : (
-              <button className="btn btn-primary btn-sm gap-2" onClick={runFullCheck}>
-                <CheckCircle size={14} /> Check all cohorts
-              </button>
-            )}
-            <div className="text-xs text-base-content/60 text-center">
-              {data.sources.last_full_check?.finished_at ? (
-                <>
-                  Last full check: {fmtDayFirst(data.sources.last_full_check.finished_at)}
-                  {data.sources.last_full_check.by && ` by ${data.sources.last_full_check.by}`}
-                  {` · ${data.sources.last_full_check.completed ?? 0} of ${data.sources.last_full_check.cohorts ?? 0} cohorts`}
-                  {data.sources.last_full_check.started_at && (() => {
-                    const minutes = Math.round((new Date(data.sources.last_full_check!.finished_at!).getTime()
-                      - new Date(data.sources.last_full_check!.started_at!).getTime()) / 60000);
-                    return ` · took ${minutes < 1 ? 'under a minute' : `${minutes} min`}`;
-                  })()}
-                  {data.sources.last_full_check.error && (
-                    <span className="text-error"> · stopped: {data.sources.last_full_check.error}</span>
-                  )}
-                </>
-              ) : 'No full check of all cohorts has been run yet.'}
-            </div>
-            {jobError && <div className="text-error text-xs">{jobError}</div>}
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 max-w-6xl mx-auto">
-            {cardCohorts.map(c => {
-              const s = summaries[c];
-              return (
-                <button key={c} onClick={() => setCohort(c)} style={BLUE}
-                        className="rounded-xl border p-4 text-left shadow-sm hover:shadow-md hover:brightness-[0.97] transition">
-                  <div className="text-lg font-bold leading-tight mb-2 break-words">{c}</div>
-                  <div className="text-sm">
-                    <span className="text-2xl font-semibold">{s.variables_with_issues}</span> variables with issues
-                  </div>
-                  <div className="text-sm opacity-80">
-                    of {s.variables_total ?? '—'} variables in the dictionary
-                  </div>
-                  <div className="text-xs opacity-70 mt-2">
-                    {s.dictionary_uploaded_at ? `Dictionary updated ${fmtDay(s.dictionary_uploaded_at)}` : 'No dictionary on file'}
-                  </div>
-                  {sharing[c]?.enabled && (
-                    <div className="text-xs mt-1 font-medium">Shown on the explore page</div>
-                  )}
+              <div className="join" role="group" aria-label="Issues tab for all cohorts">
+                <button className="btn join-item gap-2" disabled={bulkSaving || tabCohorts.every(c => sharing[c]?.enabled)}
+                        onClick={() => setTabForAll(true)}>
+                  <Eye size={15} /> Show for all
                 </button>
+                <button className="btn join-item gap-2" disabled={bulkSaving || shownCohorts.length === 0}
+                        onClick={() => setTabForAll(false)}>
+                  <EyeOff size={15} /> Hide for all
+                </button>
+              </div>
+              {bulkSaving && <span className="loading loading-spinner loading-sm" />}
+            </div>
+            {bulkError && <div className="text-error text-xs w-full">{bulkError}</div>}
+          </section>
+
+          {visibleCards.length === 0 && (
+            <p className="text-sm text-base-content/60 text-center">No cohort matches &quot;{query}&quot;.</p>
+          )}
+          <div className="grid gap-3.5" style={{gridTemplateColumns: 'repeat(auto-fill, minmax(17.5rem, 1fr))'}}>
+            {visibleCards.map(c => {
+              const s = summaries[c];
+              const total = s.variables_total;
+              const hasDictionary = !!s.dictionary_file;
+              const shown = !!sharing[c]?.enabled;
+              const share = total ? Math.min(100, Math.round((s.variables_with_issues / total) * 100)) : 0;
+              return (
+                <div key={c}
+                     className={`rounded-xl border p-4 flex flex-col gap-2.5 shadow-sm hover:shadow-md transition ${hasDictionary ? '' : 'opacity-70'}`}
+                     style={{...BLUE, ...(shown ? {borderColor: '#3b5bdb', boxShadow: '0 0 0 1px #3b5bdb'} : {}),
+                             ...(hasDictionary ? {} : {background: '#f1f5f9'})}}>
+                  <button className="text-left flex flex-col gap-2" onClick={() => setCohort(c)} title={`Open ${c}`}>
+                    <span className="text-base font-bold leading-tight break-words">{c}</span>
+                    <span className="flex items-baseline gap-1.5">
+                      <span className="text-2xl font-bold">{s.variables_with_issues}</span>
+                      <span className="text-sm opacity-80">of {total ?? '—'} variables with issues</span>
+                    </span>
+                    <span className="block h-1.5 w-full rounded-full overflow-hidden" style={{background: '#dbe3f4'}} aria-hidden="true">
+                      <span className="block h-1.5" style={{width: `${share}%`, background: '#3b5bdb'}} />
+                    </span>
+                    <span className="text-xs opacity-75">
+                      {s.dictionary_uploaded_at ? `Dictionary updated ${fmtDay(s.dictionary_uploaded_at)}` : 'No dictionary on file'}
+                    </span>
+                  </button>
+                  {hasDictionary && (
+                    <label className="flex items-center justify-between gap-2 pt-2 border-t text-xs cursor-pointer"
+                           style={{borderColor: '#dbe3f4'}}>
+                      <span>Issues tab on Explore</span>
+                      <span className="flex items-center gap-2">
+                        {cardSaving === c && <span className="loading loading-spinner loading-xs" />}
+                        <input type="checkbox" className="toggle toggle-sm toggle-primary" checked={shown}
+                               disabled={cardSaving === c || bulkSaving} onChange={() => toggleCohortTab(c)} />
+                      </span>
+                    </label>
+                  )}
+                </div>
               );
             })}
           </div>
-        </>
+        </div>
       ) : (
         // --- one cohort: the shared view, with the dashboard's own controls in its slots ---
         <CohortIssuesView

@@ -1538,12 +1538,17 @@ def _clear_check_caches() -> None:
 
 @router.post("/data-quality/full-check")
 def start_full_check(user: Any = Depends(get_current_user)) -> dict[str, Any]:
-    """Check every cohort: the concept check of every cohort in the background,
+    """Check every cohort with a dictionary: its concept check in the background,
     and every other check recomputed from scratch at the next load. When it
     ends, when and by whom is kept for the dashboard."""
     _require_admin(user)
     _clear_check_caches()
-    return _start_concept_job(_known_cohorts(), user, full=True)
+    # Only cohorts with a dictionary: without one there is nothing to check,
+    # and counting them made "62 of 62 cohorts" say more than was checked.
+    from src.upload import get_latest_datadictionary
+    targets = [c for c in _known_cohorts()
+               if get_latest_datadictionary(os.path.join(settings.cohort_folder, c))]
+    return _start_concept_job(targets, user, full=True)
 
 
 @router.get("/data-quality/concept-check/status")
