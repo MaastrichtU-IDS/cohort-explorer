@@ -127,6 +127,17 @@ def dictionary_issues(cohort: str, index: dict[str, Any]) -> list[dict[str, Any]
             issues.append(_issue(cohort, "syntax.unit_not_recognised", variable, row_no,
                                  f"UNITS '{units}' is not a unit the explorer can read (UCUM spelling, such as mg/dL, mmol/L, 10*3/uL)."))
 
+        # S6, unit-based: a negative MIN for a quantity that cannot be negative.
+        # A warning (the framework's hard-limit table per concept does not exist
+        # yet; the unit's lower limit of 0 stands in for it), never an upload error.
+        if vartype in ("INT", "FLOAT") and units:
+            from src.upload import _cannot_be_negative, _range_fmt, _range_number
+            low = _range_number(re.sub(r"^(\d+)\.0+$", r"\1", _blank(norm.get("MIN")) or ""))
+            kind = _cannot_be_negative(units)
+            if kind and low is not None and low < 0:
+                issues.append(_issue(cohort, "syntax.negative_min", variable, row_no,
+                                     f"MIN is {_range_fmt(low)}, but '{units}' measures {kind}, which cannot be negative."))
+
         if vartype in ("INT", "FLOAT"):
             bad = [c for c in missing if _number(c) is None or (vartype == "INT" and not float(_number(c)).is_integer())]
             if bad:

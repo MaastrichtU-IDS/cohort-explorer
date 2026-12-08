@@ -708,8 +708,8 @@ def _check_declared_range_and_missing(row: pd.Series, columns: Any, vartype: str
 
     - S1: MIN or MAX that is not a number for INT or FLOAT, or not a date or
       year for DATETIME.
-    - S6: MIN above MAX; or a negative MIN for a quantity that cannot be
-      negative, decided from UNITS.
+    - S6: MIN above MAX. (A negative MIN for a quantity that cannot be
+      negative is a dashboard warning, not an upload error.)
     - S7: a declared missing code that is also a category code, so a value
       in the data cannot be told apart. (A missing code inside MIN to MAX is
       not reported: dropped on request.)
@@ -733,9 +733,10 @@ def _check_declared_range_and_missing(row: pd.Series, columns: Any, vartype: str
                 out.append(f"{label} '{raw}' is not a number, but VARTYPE is {vartype}.")
         if low is not None and high is not None and low > high:
             out.append(f"MIN {_range_fmt(low)} is above MAX {_range_fmt(high)}.")
-        kind = _cannot_be_negative(cell("UNITS"))
-        if kind and low is not None and low < 0:
-            out.append(f"MIN is {_range_fmt(low)}, but '{cell('UNITS')}' measures {kind}, which cannot be negative.")
+        # A negative MIN for a quantity that cannot be negative is reported on
+        # the Data Quality Dashboard only (dq_extended, syntax.negative_min):
+        # the framework's S6 compares with a per-concept hard-limit table, which
+        # the unit-based lower limit only stands in for, so it does not block.
     elif vartype == "DATETIME":
         # A bare number shorter than a year (a month or day count typed
         # DATETIME) is no date to compare: a parser reads 1 as a day and 99 as
