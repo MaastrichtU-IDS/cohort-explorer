@@ -710,8 +710,9 @@ def _check_declared_range_and_missing(row: pd.Series, columns: Any, vartype: str
       year for DATETIME.
     - S6: MIN above MAX; or a negative MIN for a quantity that cannot be
       negative, decided from UNITS.
-    - S7: a declared missing code that is also a category code, or lies
-      inside MIN to MAX, so a value in the data cannot be told apart.
+    - S7: a declared missing code that is also a category code, so a value
+      in the data cannot be told apart. (A missing code inside MIN to MAX is
+      not reported: dropped on request.)
     """
     def cell(col: str) -> str:
         if col not in columns:
@@ -761,16 +762,6 @@ def _check_declared_range_and_missing(row: pd.Series, columns: Any, vartype: str
         if entry:
             out.append(f"Missing code '{code}' is also the category '{entry}': a {code} in the data cannot be "
                        f"told apart as missing or as that category.")
-            continue
-        value = _range_number(code)
-        if value is not None and low is not None and high is not None and low <= value <= high:
-            out.append(f"Missing code '{code}' lies inside the declared range {_range_fmt(low)} to "
-                       f"{_range_fmt(high)}, so it cannot be told apart from a real value.")
-            continue
-        as_date = _range_date(code) if d_low is not None and d_high is not None else None
-        if as_date is not None and d_low <= as_date <= d_high:
-            out.append(f"Missing code '{code}' lies inside the declared range {raw_min} to {raw_max}, "
-                       f"so it cannot be told apart from a real date.")
     return out
 
 
