@@ -219,7 +219,7 @@ function DataQualityPage() {
     }
   };
 
-  const summaries = data?.cohort_summary || {};
+  const summaries = useMemo(() => data?.cohort_summary || {}, [data]);
 
   // The cards: every cohort with a dictionary or with issues.
   const cardCohorts = useMemo(
