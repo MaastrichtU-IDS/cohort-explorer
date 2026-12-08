@@ -1516,7 +1516,8 @@ def _cohort_summary(cohorts: list[str], issues: list[dict[str, Any]],
                     dictionaries: dict[str, Optional[dict[str, Any]]]) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     for cohort in cohorts:
-        mine = [i for i in issues if i["cohort"] == cohort]
+        # The counts leave out the types that are not the data owners' to fix.
+        mine = [i for i in issues if i["cohort"] == cohort and i["type"] not in NOT_FOR_OWNERS]
         index = dictionaries.get(cohort) or _dictionary_index(cohort)
         out[cohort] = {
             "issues": len(mine),
@@ -1668,9 +1669,10 @@ def cohort_data_quality(cohort: str, user: Any = Depends(get_current_user)) -> d
     allowed = set(sharing["types"])
     full = _stored_payload_or_202()
     issues = [i for i in full["issues"] if i["cohort"] == cohort_id and i["type"] in allowed]
-    variables = {i["variable"].strip().lower() for i in issues if i.get("variable")}
+    counted = [i for i in issues if i["type"] not in NOT_FOR_OWNERS]
+    variables = {i["variable"].strip().lower() for i in counted if i.get("variable")}
     summary = dict(full["cohort_summary"].get(cohort_id) or {})
-    summary.update(issues=len(issues), variables_with_issues=len(variables))
+    summary.update(issues=len(counted), variables_with_issues=len(variables))
     return {
         "generated_at": full["generated_at"],
         "updating": full.get("updating", False),
