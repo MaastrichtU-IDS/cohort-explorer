@@ -853,6 +853,23 @@ def get_cached_cohort_ids() -> List[str]:
     return list(_cohorts_cache.keys())
 
 
+def cohorts_user_can_edit(user_email: str) -> set:
+    """Ids of the cohorts a user may edit (an admin: all; else data owner,
+    administrator or contact person), by the same rule as
+    get_cohorts_from_cache, without copying the cohorts."""
+    _ensure_cache_loaded()
+    email = (user_email or "").lower()
+    if email in settings.admins_list:
+        return set(_cohorts_cache.keys())
+    out = set()
+    for cohort_id, cohort in _cohorts_cache.items():
+        if (email in cohort.cohort_email
+                or (cohort.administrator_email and email == cohort.administrator_email.lower())
+                or (cohort.study_contact_person_email and email == cohort.study_contact_person_email.lower())):
+            out.add(cohort_id)
+    return out
+
+
 _LEADING_COUNT = re.compile(r"^\s*(\d{1,3}(?:[.,\s]\d{3})+(?!\d)|\d+)")
 
 

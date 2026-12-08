@@ -3344,13 +3344,21 @@ def init_triplestore():
                 print(f"🔒 Worker {os.getpid()} acquired initialization lock")
             except BlockingIOError:
                 print(f"⏳ Worker {os.getpid()} waiting for initialization to complete by another worker...")
-                # Another worker is initializing, wait for it to complete
-                time.sleep(5)
-                # Initialize cache directly from source files (no SPARQL)
-                from src.cohort_cache import initialize_cache_from_source_files
-                admin_email = settings.admins_list[0]
-                initialize_cache_from_source_files(admin_email)
-                print(f"✅ Worker {os.getpid()} cache initialized from source files")
+                # Another worker is initializing: wait until it is done (it holds
+                # the lock until the cache is built and saved), then read the
+                # cache it wrote. Each waiting worker used to rebuild the whole
+                # cache from the Excel and CSV files itself, deleting and
+                # rewriting the shared file: with 8 workers that was 8 rebuilds,
+                # and each rewrite made every other worker reload on its next
+                # request, so the explore page was slow after every restart.
+                from src.cohort_cache import initialize_cache_from_source_files, load_cache_from_disk
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                if load_cache_from_disk():
+                    print(f"✅ Worker {os.getpid()} cache loaded from disk")
+                else:
+                    initialize_cache_from_source_files(settings.admins_list[0])
+                    print(f"✅ Worker {os.getpid()} cache initialized from source files")
                 return
             
             # If we reach here, we have the lock and should proceed with initialization

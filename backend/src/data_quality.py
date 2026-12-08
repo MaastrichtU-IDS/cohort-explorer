@@ -1082,8 +1082,9 @@ def _require_admin(user: dict[str, Any]) -> None:
 
 
 def _known_cohorts() -> list[str]:
-    from src.cohort_cache import get_cohorts_from_cache
-    return sorted(get_cohorts_from_cache(settings.admins_list[0]).keys())
+    # Names only: get_cohorts_from_cache copies every cohort with its variables.
+    from src.cohort_cache import get_cached_cohort_ids
+    return sorted(get_cached_cohort_ids())
 
 
 def _attach_variable_details(issues: list[dict[str, Any]]) -> None:
@@ -1465,9 +1466,8 @@ def _sharing_of(cohort_id: str) -> dict[str, Any]:
 
 def _is_owner(user: dict[str, Any], cohort_id: str) -> bool:
     """Admins and the cohort's owners: the cache's can_edit for this user."""
-    from src.cohort_cache import get_cohorts_from_cache
-    cohort = get_cohorts_from_cache(str(user.get("email") or "")).get(cohort_id)
-    return bool(cohort is not None and getattr(cohort, "can_edit", False))
+    from src.cohort_cache import cohorts_user_can_edit
+    return cohort_id in cohorts_user_can_edit(str(user.get("email") or ""))
 
 
 def _may_view_shared(user: dict[str, Any], cohort_id: str) -> bool:
@@ -1612,10 +1612,10 @@ def set_sharing_all(body: dict[str, Any], user: Any = Depends(get_current_user))
 def cohort_data_quality_access(user: Any = Depends(get_current_user)) -> dict[str, Any]:
     """The cohorts whose issues this user may see on the explore page: shared
     ones that the user is an admin or owner of."""
-    from src.cohort_cache import get_cohorts_from_cache
+    from src.cohort_cache import cohorts_user_can_edit
     shared = [c for c, entry in _load_sharing().items() if entry.get("enabled")]
-    mine = get_cohorts_from_cache(str(user.get("email") or ""))
-    return {"cohorts": sorted(c for c in shared if c in mine and getattr(mine[c], "can_edit", False))}
+    mine = cohorts_user_can_edit(str(user.get("email") or ""))
+    return {"cohorts": sorted(c for c in shared if c in mine)}
 
 
 @router.get("/cohort-data-quality/{cohort}")
