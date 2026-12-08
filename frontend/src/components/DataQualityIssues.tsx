@@ -878,20 +878,29 @@ export function CohortIssuesView({data, cohort, quietTags = false, topRight, bel
 // A cohort's data quality tab on its explore-page card: the issue types an
 // admin chose to share, for the platform admins and the cohort's owners only
 // (the backend refuses everyone else), with quieter tags.
+// Each cohort's tab result, kept while the page is open: going back to the tab
+// shows it at once instead of asking the server again. A reload starts afresh.
+const exploreTabResults = new Map<string, Payload>();
+
 export function ExploreDataQualityTab({cohort}: {cohort: string}) {
-  const [data, setData] = useState<Payload | null>(null);
+  const [data, setData] = useState<Payload | null>(() => exploreTabResults.get(cohort) || null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     let live = true;
-    setData(null);
     setError(null);
+    const kept = exploreTabResults.get(cohort);
+    if (kept) {
+      setData(kept);
+      return () => { live = false; };
+    }
+    setData(null);
     fetch(`${apiUrl}/api/cohort-data-quality/${encodeURIComponent(cohort)}`, {credentials: 'include'})
       .then(async r => {
         if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `HTTP ${r.status}`);
         return r.json();
       })
-      .then(d => { if (live) setData(d); })
+      .then(d => { exploreTabResults.set(cohort, d); if (live) setData(d); })
       .catch(e => { if (live) setError(e?.message || 'Could not load the data quality issues'); });
     return () => { live = false; };
   }, [cohort]);

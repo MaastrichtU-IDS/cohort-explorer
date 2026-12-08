@@ -1115,7 +1115,7 @@ def get_data_quality_issues(user: Any = Depends(get_current_user)) -> dict[str, 
     carrying its cohort, type, variable where there is one, and message; and
     each cohort's sharing setting for the explore page."""
     _require_admin(user)
-    payload = _collect_all()
+    payload = _stored_payload()
     payload["sharing"] = _load_sharing()
     return payload
 
@@ -1161,6 +1161,111 @@ def _extended_issues(cohorts: list[str]) -> list[dict[str, Any]]:
     with _extended_lock:
         _extended_cache.update(signature=signature, issues=issues, mapped=mapped)
     return [dict(i) for i in issues]
+
+
+# ---------------------------------------------------------------------------
+# The assembled payload, stored once for every worker
+# ---------------------------------------------------------------------------
+# Each check keeps its own result in memory, but the backend runs several
+# workers, each with its own memory: after a restart every worker recomputed
+# everything on its first request, and the explore tab assembled the whole
+# dashboard on every click. The assembled payload is now stored on disk with
+# a signature of everything it was built from, and rebuilt (by one worker at a
+# time) only when that signature changes: a dictionary, a profiling output, a
+# mapping file, the concept results, the cohort list, or this code.
+
+_payload_memory: dict[str, Any] = {"signature": None, "payload": None}
+_payload_memory_lock = threading.Lock()
+
+# The code that decides what an issue is: a new version rebuilds the payload.
+_CHECK_SOURCES = ("data_quality.py", "dq_extended.py", "concept_semantics.py", "suspect_values.py", "upload.py")
+
+
+def _payload_path() -> str:
+    return os.path.join(settings.data_folder, "data_quality", "payload.json")
+
+
+def _mtime(path: str) -> str:
+    try:
+        st = os.stat(path)
+        return f"{st.st_mtime_ns}:{st.st_size}"
+    except OSError:
+        return "-"
+
+
+def _payload_signature() -> str:
+    """Everything the payload is built from, as names, dates and sizes: cheap
+    to compute (directory listings and stats, no file is read)."""
+    from CohortVarLinker.src.config import settings as linker_settings
+    from src.suspect_values import _profiling_files, _signature
+    here = os.path.dirname(os.path.abspath(__file__))
+    parts = [
+        _dictionary_signature(),
+        _signature(_profiling_files()),
+        # The profiling folders: their data_issues files, name lists and charts.
+        "|".join(f"{n}:{_mtime(os.path.join(settings.data_folder, n))}"
+                 for n in sorted(os.listdir(settings.data_folder)) if n.startswith("dcr_output_"))
+        if os.path.isdir(settings.data_folder) else "",
+        _mtime(_concept_results_path()),
+        _mtime(_generation_path()),
+        ",".join(_known_cohorts()),
+        "|".join(f"{n}:{_mtime(os.path.join(here, n))}" for n in _CHECK_SOURCES),
+    ]
+    try:
+        out_dir = linker_settings.output_dir
+        parts.append("|".join(f"{n}:{_mtime(os.path.join(out_dir, n))}"
+                              for n in sorted(os.listdir(out_dir)) if n.endswith(".csv")))
+    except OSError:
+        parts.append("")
+    import hashlib
+    return hashlib.sha256("#".join(parts).encode()).hexdigest()
+
+
+def _stored_payload() -> dict[str, Any]:
+    """The dashboard's payload: from this worker's memory, else the copy on
+    disk, else built now and stored for the other workers. The parts that
+    change by the minute (the concept job, the last full check) are read fresh."""
+    signature = _payload_signature()
+    payload = None
+    with _payload_memory_lock:
+        if _payload_memory["signature"] == signature:
+            payload = _payload_memory["payload"]
+    if payload is None:
+        payload = _read_stored_payload(signature)
+    if payload is None:
+        import fcntl
+        lock_path = _payload_path() + ".lock"
+        os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+        with open(lock_path, "w") as lock:
+            # One worker builds; the others wait here, then read its copy.
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                payload = _read_stored_payload(signature)
+                if payload is None:
+                    generation = _mtime(_generation_path())
+                    if _seen_generation["value"] not in (None, generation):
+                        _clear_local_caches()  # a full check started since this worker last built
+                    _seen_generation["value"] = generation
+                    payload = _collect_all()
+                    _write_json_file(_payload_path(), {"signature": signature, "payload": payload})
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+        with _payload_memory_lock:
+            _payload_memory.update(signature=signature, payload=payload)
+    out = dict(payload)
+    out["sources"] = {**payload["sources"],
+                      "concepts": {**payload["sources"]["concepts"], "job": _read_job()},
+                      "last_full_check": _read_json_file(_last_full_check_path()) or None}
+    return out
+
+
+def _read_stored_payload(signature: str) -> Optional[dict[str, Any]]:
+    stored = _read_json_file(_payload_path())
+    if stored.get("signature") != signature or not isinstance(stored.get("payload"), dict):
+        return None
+    with _payload_memory_lock:
+        _payload_memory.update(signature=signature, payload=stored["payload"])
+    return stored["payload"]
 
 
 def _collect_all() -> dict[str, Any]:
@@ -1469,7 +1574,7 @@ def cohort_data_quality(cohort: str, user: Any = Depends(get_current_user)) -> d
         raise HTTPException(status_code=403, detail="Only admins and this cohort's owners can see its data quality issues, once they are shared.")
     sharing = _sharing_of(cohort_id)
     allowed = set(sharing["types"])
-    full = _collect_all()
+    full = _stored_payload()
     issues = [i for i in full["issues"] if i["cohort"] == cohort_id and i["type"] in allowed]
     variables = {i["variable"].strip().lower() for i in issues if i.get("variable")}
     summary = dict(full["cohort_summary"].get(cohort_id) or {})
@@ -1521,8 +1626,26 @@ def _start_concept_job(targets: list[str], user: dict[str, Any], full: bool) -> 
     return job
 
 
+def _generation_path() -> str:
+    return os.path.join(settings.data_folder, "data_quality", "generation.txt")
+
+
 def _clear_check_caches() -> None:
-    """Forget every cached check result, so the next load recomputes them all."""
+    """Forget every cached check result, so the next load recomputes them all,
+    in every worker: the generation file changes, which changes the payload's
+    signature, and a worker that builds a payload of a new generation first
+    clears its own caches."""
+    _clear_local_caches()
+    os.makedirs(os.path.dirname(_generation_path()), exist_ok=True)
+    with open(_generation_path(), "w") as f:
+        f.write(datetime.now().isoformat())
+
+
+_seen_generation: dict[str, Optional[str]] = {"value": None}
+
+
+def _clear_local_caches() -> None:
+    """This worker's cached check results, all of them."""
     from src import suspect_values
     with _syntax_lock:
         _syntax_cache.update(signature=None, data=None)
@@ -1534,6 +1657,13 @@ def _clear_check_caches() -> None:
         _dictionary_cache.clear()
     with suspect_values._cache_lock:
         suspect_values._cache.update(signature=None)
+    # The assembled payload too, on disk (every worker) and in this worker.
+    with _payload_memory_lock:
+        _payload_memory.update(signature=None, payload=None)
+    try:
+        os.remove(_payload_path())
+    except OSError:
+        pass
 
 
 @router.post("/data-quality/full-check")
