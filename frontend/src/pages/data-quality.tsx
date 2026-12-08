@@ -15,7 +15,12 @@ import {apiUrl} from '@/utils';
 import AdminOnly from '@/components/AdminOnly';
 import {BLUE, CohortIssuesView, ConceptJob, Payload, fmtDay, fmtDayFirst, typeLabel} from '@/components/DataQualityIssues';
 
-type Sharing = {enabled: boolean; types: string[]; updated_at?: string; updated_by?: string};
+type Sharing = {enabled: boolean; types: string[]; updated_at?: string; updated_by?: string;
+                // An admin confirmed sharing types that are not meant for the data owners.
+                not_for_owners_confirmed?: boolean};
+
+// Shared by default: every type meant for the data owners.
+const defaultSharedTypes = (data: Payload): string[] => data.types.filter(t => !t.not_for_owners).map(t => t.key);
 
 // Whether a cohort's issues show on its explore-page card (to the platform's
 // admins and the cohort's owners), and which issue types. Saved at each change.
@@ -39,7 +44,8 @@ const SharingControl = ({cohort, data, sharing, onChange}: {
       });
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `HTTP ${r.status}`);
       const d = await r.json();
-      onChange({enabled: !!d.enabled, types: d.types || [], updated_at: d.updated_at, updated_by: d.updated_by});
+      onChange({enabled: !!d.enabled, types: d.types || [], updated_at: d.updated_at, updated_by: d.updated_by,
+                not_for_owners_confirmed: !!d.not_for_owners_confirmed});
     } catch (e: any) {
       setError(e?.message || 'Could not save');
     } finally {
@@ -66,9 +72,19 @@ const SharedTypesPanel = ({cohort, data, sharing, onChange}: {
   onChange: (next: Sharing) => void;
 }) => {
   const [error, setError] = useState<string | null>(null);
+  // A selection waiting for the admin to confirm sharing types not meant for the data owners.
+  const [pending, setPending] = useState<string[] | null>(null);
   const selected = new Set(sharing.types);
+  const notForOwners = new Set(data.types.filter(t => t.not_for_owners).map(t => t.key));
 
-  const save = async (types: string[]) => {
+  // Asked once per cohort: again only after these types (or the whole tab) were hidden.
+  const request = (types: string[]) => {
+    const adds = types.some(k => notForOwners.has(k) && !selected.has(k));
+    if (adds && !sharing.not_for_owners_confirmed) setPending(types);
+    else save(types, false);
+  };
+
+  const save = async (types: string[], confirmed: boolean) => {
     setError(null);
     const previous = sharing;
     onChange({...sharing, types});
@@ -76,11 +92,15 @@ const SharedTypesPanel = ({cohort, data, sharing, onChange}: {
       const r = await fetch(`${apiUrl}/api/data-quality/sharing/${encodeURIComponent(cohort)}`, {
         method: 'PUT', credentials: 'include',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({types}),
+        body: JSON.stringify(confirmed ? {types, confirm_not_for_owners: true} : {types}),
       });
-      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `HTTP ${r.status}`);
+      if (!r.ok) {
+        const detail = (await r.json().catch(() => ({}))).detail;
+        throw new Error((typeof detail === 'string' ? detail : detail?.message) || `HTTP ${r.status}`);
+      }
       const d = await r.json();
-      onChange({enabled: !!d.enabled, types: d.types || [], updated_at: d.updated_at, updated_by: d.updated_by});
+      onChange({enabled: !!d.enabled, types: d.types || [], updated_at: d.updated_at, updated_by: d.updated_by,
+                not_for_owners_confirmed: !!d.not_for_owners_confirmed});
     } catch (e: any) {
       onChange(previous);
       setError(e?.message || 'Could not save');
@@ -90,13 +110,13 @@ const SharedTypesPanel = ({cohort, data, sharing, onChange}: {
   const toggle = (key: string) => {
     const next = new Set(selected);
     if (next.has(key)) next.delete(key); else next.add(key);
-    save(data.types.filter(t => next.has(t.key)).map(t => t.key));
+    request(data.types.filter(t => next.has(t.key)).map(t => t.key));
   };
 
   const setGroup = (category: string, on: boolean) => {
     const next = new Set(selected);
     for (const t of data.types) if (t.category === category) { if (on) next.add(t.key); else next.delete(t.key); }
-    save(data.types.filter(t => next.has(t.key)).map(t => t.key));
+    request(data.types.filter(t => next.has(t.key)).map(t => t.key));
   };
 
   return (
@@ -125,6 +145,7 @@ const SharedTypesPanel = ({cohort, data, sharing, onChange}: {
                     <input type="checkbox" className="checkbox checkbox-xs" checked={selected.has(t.key)}
                            onChange={() => toggle(t.key)} />
                     <span>{typeLabel(t)}</span>
+                    {t.not_for_owners && <span className="text-base-content/50">(not for data owners)</span>}
                   </label>
                 ))}
               </div>
@@ -132,6 +153,29 @@ const SharedTypesPanel = ({cohort, data, sharing, onChange}: {
           );
         })}
       </div>
+      {pending && (
+        <div className="modal modal-open" role="dialog" aria-modal="true">
+          <div className="modal-box">
+            <h3 className="font-bold text-lg">Show these issues to the data owners?</h3>
+            <p className="py-3 text-sm">
+              These issues are not likely to be relevant to the data owners of {cohort}: they concern the
+              platform&apos;s own work (the cross-study mappings, or a check that did not finish), not the
+              dictionary or the data.
+            </p>
+            <ul className="list-disc ml-5 text-sm">
+              {data.types.filter(t => notForOwners.has(t.key) && pending.includes(t.key) && !selected.has(t.key))
+                .map(t => <li key={t.key}>{typeLabel(t)}</li>)}
+            </ul>
+            <p className="pt-3 text-sm">Do you really want to display them on the explore page?</p>
+            <div className="modal-action">
+              <button className="btn" onClick={() => setPending(null)}>No, keep them hidden</button>
+              <button className="btn btn-primary" onClick={() => { const types = pending; setPending(null); save(types, true); }}>
+                Yes, show them
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
@@ -171,8 +215,9 @@ function DataQualityPage() {
       setJob(payload.sources.concepts.job);
       const s: Record<string, Sharing> = {};
       for (const [c, v] of Object.entries(payload.sharing || {})) {
-        s[c] = {enabled: !!v.enabled, types: v.types || payload.types.map(t => t.key),
-                updated_at: v.updated_at, updated_by: v.updated_by};
+        s[c] = {enabled: !!v.enabled, types: v.types || defaultSharedTypes(payload),
+                updated_at: v.updated_at, updated_by: v.updated_by,
+                not_for_owners_confirmed: !!v.not_for_owners_confirmed};
       }
       setSharing(s);
     } catch (e: any) {
@@ -269,8 +314,9 @@ function DataQualityPage() {
       const d = await r.json();
       const next: Record<string, Sharing> = {};
       for (const [c, v] of Object.entries<any>(d.sharing || {})) {
-        next[c] = {enabled: !!v.enabled, types: v.types || (data?.types || []).map(t => t.key),
-                   updated_at: v.updated_at, updated_by: v.updated_by};
+        next[c] = {enabled: !!v.enabled, types: v.types || (data ? defaultSharedTypes(data) : []),
+                   updated_at: v.updated_at, updated_by: v.updated_by,
+                   not_for_owners_confirmed: !!v.not_for_owners_confirmed};
       }
       setSharing(next);
     } catch (e: any) {
@@ -280,7 +326,7 @@ function DataQualityPage() {
     }
   };
 
-  const cohortSharing: Sharing = sharing[cohort] || {enabled: false, types: (data?.types || []).map(t => t.key)};
+  const cohortSharing: Sharing = sharing[cohort] || {enabled: false, types: data ? defaultSharedTypes(data) : []};
   const conceptStatus = cohort ? data?.sources.concepts.cohorts[cohort] : undefined;
 
   const picker = (
@@ -296,29 +342,6 @@ function DataQualityPage() {
       </select>
     </label>
   );
-
-  // One cohort's issues tab on the explore page, switched from its card.
-  const [cardSaving, setCardSaving] = useState<string | null>(null);
-  const toggleCohortTab = async (c: string) => {
-    const enabled = !sharing[c]?.enabled;
-    setCardSaving(c);
-    setBulkError(null);
-    try {
-      const r = await fetch(`${apiUrl}/api/data-quality/sharing/${encodeURIComponent(c)}`, {
-        method: 'PUT', credentials: 'include',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({enabled}),
-      });
-      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `HTTP ${r.status}`);
-      const d = await r.json();
-      setSharing(prev => ({...prev, [c]: {enabled: !!d.enabled, types: d.types || [],
-                                           updated_at: d.updated_at, updated_by: d.updated_by}}));
-    } catch (e: any) {
-      setBulkError(`${c}: ${e?.message || 'could not save'}`);
-    } finally {
-      setCardSaving(null);
-    }
-  };
 
   // Landing: find and sort the cards.
   const [query, setQuery] = useState('');
@@ -337,7 +360,9 @@ function DataQualityPage() {
     <>
       Last full check {fmtDayFirst(last.finished_at)}
       {last.by && ` by ${last.by}`}
-      {` · ${last.completed ?? 0} of ${last.cohorts ?? 0} cohorts with a dictionary checked`}
+      {/* A run from before the check was limited to cohorts with a dictionary
+          counted every cohort; only those with a dictionary had anything to check. */}
+      {` · ${Math.min(last.completed ?? 0, tabCohorts.length)} of ${Math.min(last.cohorts ?? 0, tabCohorts.length)} cohorts with a dictionary checked`}
       {last.started_at && (() => {
         const minutes = Math.round((new Date(last.finished_at!).getTime() - new Date(last.started_at!).getTime()) / 60000);
         return ` · took ${minutes < 1 ? 'under a minute' : `${minutes} min`}`;
@@ -361,9 +386,6 @@ function DataQualityPage() {
             {jobError && <p className="text-error text-xs">{jobError}</p>}
           </div>
           <div className="flex items-center gap-2">
-            <button className="btn btn-outline btn-square" onClick={load} title="Refresh" aria-label="Refresh">
-              <RefreshCw size={16} />
-            </button>
             {job?.running ? (
               <span className="flex items-center gap-2 text-sm text-base-content/80 px-2">
                 <span className="loading loading-spinner loading-sm" />
@@ -452,40 +474,23 @@ function DataQualityPage() {
           <div className="grid gap-3.5" style={{gridTemplateColumns: 'repeat(auto-fill, minmax(17.5rem, 1fr))'}}>
             {visibleCards.map(c => {
               const s = summaries[c];
-              const total = s.variables_total;
               const hasDictionary = !!s.dictionary_file;
-              const shown = !!sharing[c]?.enabled;
-              const share = total ? Math.min(100, Math.round((s.variables_with_issues / total) * 100)) : 0;
               return (
-                <div key={c}
-                     className={`rounded-xl border p-4 flex flex-col gap-2.5 shadow-sm hover:shadow-md transition ${hasDictionary ? '' : 'opacity-70'}`}
-                     style={{...BLUE, ...(shown ? {borderColor: '#3b5bdb', boxShadow: '0 0 0 1px #3b5bdb'} : {}),
-                             ...(hasDictionary ? {} : {background: '#f1f5f9'})}}>
-                  <button className="text-left flex flex-col gap-2" onClick={() => setCohort(c)} title={`Open ${c}`}>
-                    <span className="text-base font-bold leading-tight break-words">{c}</span>
-                    <span className="flex items-baseline gap-1.5">
-                      <span className="text-2xl font-bold">{s.variables_with_issues}</span>
-                      <span className="text-sm opacity-80">of {total ?? '—'} variables with issues</span>
-                    </span>
-                    <span className="block h-1.5 w-full rounded-full overflow-hidden" style={{background: '#dbe3f4'}} aria-hidden="true">
-                      <span className="block h-1.5" style={{width: `${share}%`, background: '#3b5bdb'}} />
-                    </span>
-                    <span className="text-xs opacity-75">
-                      {s.dictionary_uploaded_at ? `Dictionary updated ${fmtDay(s.dictionary_uploaded_at)}` : 'No dictionary on file'}
-                    </span>
-                  </button>
-                  {hasDictionary && (
-                    <label className="flex items-center justify-between gap-2 pt-2 border-t text-xs cursor-pointer"
-                           style={{borderColor: '#dbe3f4'}}>
-                      <span>Issues tab on Explore</span>
-                      <span className="flex items-center gap-2">
-                        {cardSaving === c && <span className="loading loading-spinner loading-xs" />}
-                        <input type="checkbox" className="toggle toggle-sm toggle-primary" checked={shown}
-                               disabled={cardSaving === c || bulkSaving} onChange={() => toggleCohortTab(c)} />
-                      </span>
-                    </label>
+                <button key={c} onClick={() => setCohort(c)} title={`Open ${c}`}
+                        className={`rounded-xl border p-4 text-left flex flex-col gap-2 shadow-sm hover:shadow-md hover:brightness-[0.97] transition ${hasDictionary ? '' : 'opacity-70'}`}
+                        style={{...BLUE, ...(hasDictionary ? {} : {background: '#f1f5f9'})}}>
+                  <span className="text-base font-bold leading-tight break-words">{c}</span>
+                  <span className="flex items-baseline gap-1.5">
+                    <span className="text-2xl font-bold">{s.variables_with_issues}</span>
+                    <span className="text-sm opacity-80">of {s.variables_total ?? '—'} variables with issues</span>
+                  </span>
+                  <span className="text-xs opacity-75">
+                    {s.dictionary_uploaded_at ? `Dictionary updated ${fmtDay(s.dictionary_uploaded_at)}` : 'No dictionary on file'}
+                  </span>
+                  {sharing[c]?.enabled && (
+                    <span className="text-xs font-semibold text-red-700">Issues tab shown on the Explore page</span>
                   )}
-                </div>
+                </button>
               );
             })}
           </div>
@@ -496,6 +501,7 @@ function DataQualityPage() {
           key={cohort}
           data={data}
           cohort={cohort}
+          defaultHiddenTypes={data.types.filter(t => t.not_for_owners).map(t => t.key)}
           picker={picker}
           topRight={
             <SharingControl cohort={cohort} data={data} sharing={cohortSharing}

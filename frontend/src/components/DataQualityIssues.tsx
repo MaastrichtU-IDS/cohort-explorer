@@ -54,6 +54,8 @@ export interface IssueType {
   example?: string | null;
   // Catch-alls and check failures: shown only when a cohort has some.
   occasional?: boolean;
+  // Not the data owners' to fix (mappings, a failed check): unselected by default.
+  not_for_owners?: boolean;
 }
 
 export const typeLabel = (t?: IssueType, fallback = '') =>
@@ -179,7 +181,8 @@ export interface Payload {
   check_status?: Record<string, Record<string, {checked: boolean; note: string}>>;
   // Dashboard only: per cohort, whether its issues show on the explore page,
   // and which types.
-  sharing?: Record<string, {enabled?: boolean; types?: string[]; updated_at?: string; updated_by?: string}>;
+  sharing?: Record<string, {enabled?: boolean; types?: string[]; updated_at?: string; updated_by?: string;
+                            not_for_owners_confirmed?: boolean}>;
   sources: {
     syntax: {checked_at?: string | null};
     concepts: {cohorts: Record<string, {checked_at?: string | null; stale?: boolean; status?: string}>; job: ConceptJob};
@@ -382,9 +385,11 @@ export const DISPLAY_MODES: {key: DisplayMode; label: string}[] = [
 ];
 
 
-export function CohortIssuesView({data, cohort, quietTags = false, topRight, belowTop, picker, afterCard}: {
+export function CohortIssuesView({data, cohort, quietTags = false, topRight, belowTop, picker, afterCard, defaultHiddenTypes}: {
   data: Payload;
   cohort: string;
+  // Types unticked when the view opens (the dashboard: those not meant for the data owners).
+  defaultHiddenTypes?: string[];
   // Smaller, fainter tags (the explore page).
   quietTags?: boolean;
   // Slots for the dashboard: beside the file buttons, under them, between them
@@ -396,7 +401,7 @@ export function CohortIssuesView({data, cohort, quietTags = false, topRight, bel
 }) {
   // Types the reader has unticked. Kept as the hidden set, so a type that first
   // appears after a refresh is shown.
-  const [hiddenTypes, setHiddenTypes] = useState<Set<string>>(new Set());
+  const [hiddenTypes, setHiddenTypes] = useState<Set<string>>(() => new Set(defaultHiddenTypes || []));
   const [query, setQuery] = useState('');
   const [mode, setMode] = useState<DisplayMode>('by-type');
   const [chartOf, setChartOf] = useState<Issue | null>(null);

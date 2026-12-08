@@ -249,6 +249,14 @@ NON_BLOCKING_TYPES = {"syntax.units_on_non_numeric", "syntax.unit_not_recognised
 
 # Shown on the page only when a cohort has some: catch-alls and problems with
 # the check itself rather than kinds of issue.
+# Types that are not the data owners' to fix: the cross-study mappings are made
+# and kept by the platform (M1, M2, M4), and a concept check that stopped is the
+# platform's failure. Not selected by default, on the dashboard or for the
+# explore page; an admin who shares one on the explore page confirms it first.
+# (The framework's T checks, after merging, belong here once they exist.)
+NOT_FOR_OWNERS = {"mapping.mapped_variable_missing", "mapping.stale_mapping", "mapping.mapped_category_unused",
+                  "concepts.check_failed"}
+
 OCCASIONAL_TYPES = {"syntax.other", "concepts.other", "concepts.structure", "concepts.check_failed"}
 
 
@@ -1117,7 +1125,7 @@ def get_data_quality_issues(user: Any = Depends(get_current_user)) -> dict[str, 
     each cohort's sharing setting for the explore page."""
     _require_admin(user)
     payload = _stored_payload_or_202()
-    payload["sharing"] = _load_sharing()
+    payload["sharing"] = {c: _sharing_view(e) for c, e in _load_sharing().items()}
     return payload
 
 
@@ -1393,7 +1401,8 @@ def _collect_all() -> dict[str, Any]:
                               if (files := _data_issues_files(c))},
         "categories": CATEGORIES,
         "types": [{"key": k, "category": c, "label": l, "description": d, "spec": sp,
-                   "example": EXAMPLES.get(k), "occasional": k in OCCASIONAL_TYPES}
+                   "example": EXAMPLES.get(k), "occasional": k in OCCASIONAL_TYPES,
+                   "not_for_owners": k in NOT_FOR_OWNERS}
                   for k, (c, l, d, sp) in ISSUE_TYPES.items()],
         "check_status": _check_status(sorted(set(cohorts) | profiled), syntax, concept_status),
         "issues": issues,
@@ -1454,11 +1463,21 @@ def _load_sharing() -> dict[str, dict[str, Any]]:
 
 def _sharing_of(cohort_id: str) -> dict[str, Any]:
     entry = _load_sharing().get(cohort_id) or {}
+    return _sharing_view(entry)
+
+
+def _sharing_view(entry: dict[str, Any]) -> dict[str, Any]:
     types = entry.get("types")
+    confirmed = bool(entry.get("not_for_owners_confirmed"))
+    # Every type meant for the data owners until an admin changes the selection.
+    # The other types count only once an admin has confirmed sharing them.
+    selected = [t for t in types if t in ISSUE_TYPES] if isinstance(types, list) else list(ISSUE_TYPES)
+    if not confirmed:
+        selected = [t for t in selected if t not in NOT_FOR_OWNERS]
     return {
         "enabled": bool(entry.get("enabled")),
-        # All types until an admin narrows the selection.
-        "types": [t for t in types if t in ISSUE_TYPES] if isinstance(types, list) else list(ISSUE_TYPES),
+        "types": selected,
+        "not_for_owners_confirmed": confirmed and any(t in NOT_FOR_OWNERS for t in selected),
         "updated_at": entry.get("updated_at"),
         "updated_by": entry.get("updated_by"),
     }
@@ -1566,7 +1585,17 @@ def set_sharing(cohort: str, body: dict[str, Any], user: Any = Depends(get_curre
         if "enabled" in body:
             entry["enabled"] = bool(body["enabled"])
         if types is not None:
+            wanted = [t for t in types if t in NOT_FOR_OWNERS]
+            if wanted and not (entry.get("not_for_owners_confirmed") or body.get("confirm_not_for_owners") is True):
+                raise HTTPException(status_code=409, detail={
+                    "needs_confirmation": True,
+                    "message": "These issue types are not likely to be relevant to the data owners; confirm to show them on the explore page.",
+                    "types": wanted})
             entry["types"] = types
+            # Asked once per cohort, until none of these types is shared any more.
+            entry["not_for_owners_confirmed"] = bool(wanted)
+        if not entry.get("enabled"):
+            _hide_not_for_owners(entry)
         entry["updated_at"] = datetime.now().isoformat(timespec="seconds")
         entry["updated_by"] = user.get("email")
         data[cohort_id] = entry
@@ -1577,6 +1606,14 @@ def set_sharing(cohort: str, body: dict[str, Any], user: Any = Depends(get_curre
             json.dump(data, f, indent=1)
         os.replace(tmp, path)
     return {"cohort": cohort_id, **_sharing_of(cohort_id)}
+
+
+def _hide_not_for_owners(entry: dict[str, Any]) -> None:
+    """A cohort hidden from the explore page forgets the confirmation: the types
+    not meant for the data owners are unselected, and sharing them again asks again."""
+    if isinstance(entry.get("types"), list):
+        entry["types"] = [t for t in entry["types"] if t not in NOT_FOR_OWNERS]
+    entry["not_for_owners_confirmed"] = False
 
 
 @router.put("/data-quality/sharing")
@@ -1598,6 +1635,8 @@ def set_sharing_all(body: dict[str, Any], user: Any = Depends(get_current_user))
             entry = data.get(cohort_id) or {}
             if bool(entry.get("enabled")) != body["enabled"]:
                 entry.update(enabled=body["enabled"], updated_at=now, updated_by=user.get("email"))
+                if not body["enabled"]:
+                    _hide_not_for_owners(entry)
                 data[cohort_id] = entry
         path = _sharing_path()
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -1605,7 +1644,7 @@ def set_sharing_all(body: dict[str, Any], user: Any = Depends(get_current_user))
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=1)
         os.replace(tmp, path)
-    return {"sharing": _load_sharing()}
+    return {"sharing": {c: _sharing_view(e) for c, e in _load_sharing().items()}}
 
 
 @router.get("/cohort-data-quality/access")
