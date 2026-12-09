@@ -1,9 +1,13 @@
 'use client';
 
 import React, {useCallback, useEffect, useMemo, useState} from 'react';
+import Link from 'next/link';
 import {Layers, Play, RefreshCw} from 'react-feather';
 import {apiUrl} from '@/utils';
-import {MatchList, MetadataElement, MetadataMatch, SourceBadge} from '@/components/MetadataMatches';
+import LoginPrompt from '@/components/LoginPrompt';
+import ThemeVocabularyManager from '@/components/ThemeVocabularyManager';
+import {AiExplanation, MatchList, MetadataElement, MetadataMatch, SourceBadge} from '@/components/MetadataMatches';
+import {sessionIsGone} from '@/components/AdminOnly';
 
 interface FieldGroup {
   group: string;
@@ -30,6 +34,28 @@ interface JobState {
   fields?: FieldGroup[];
   counts?: Record<string, number>;
   duration_seconds?: number;
+  stall_minutes?: number;
+  kind?: 'run' | 'rebuild-themes';
+  vocab_done?: number;
+  vocab_total?: number;
+  assign_done?: number;
+  assign_total?: number | null;
+  terms_done?: number;
+  terms_total?: number | null;
+}
+
+interface RunHistoryItem {
+  started?: string;
+  finished?: string;
+  status?: string;
+  started_by?: string;
+  instructions?: string;
+  model?: string | null;
+  counts?: Record<string, number> | null;
+  duration_seconds?: number | null;
+  error?: string | null;
+  elements?: number;
+  ai_done?: number;
 }
 
 interface Results {
@@ -44,12 +70,20 @@ interface Results {
   ai_failed: Record<string, string>;
   elements: MetadataElement[];
   matches: Record<string, MetadataMatch[]>;
+  themes?: {
+    parents: {id: string; label: string}[];
+    themes: {id: string; label: string; parent: string; raw: string[]}[];
+    built?: string;
+    pipeline?: string;
+  };
+  themes_rebuilt?: string;
 }
 
 type View = 'study' | 'field' | 'ai';
 
 export default function MetadataClusteringPage() {
   const [job, setJob] = useState<JobState | null>(null);
+  const [needsLogin, setNeedsLogin] = useState(false);
   const [results, setResults] = useState<Results | null>(null);
   const [instructions, setInstructions] = useState('');
   const [starting, setStarting] = useState(false);
@@ -58,10 +92,25 @@ export default function MetadataClusteringPage() {
   const [cohort, setCohort] = useState<string>('');
   const [field, setField] = useState<string>('');
   const [aiOnly, setAiOnly] = useState(false);
+  const [history, setHistory] = useState<RunHistoryItem[]>([]);
+
+  const loadHistory = useCallback(async () => {
+    try {
+      const r = await fetch(`${apiUrl}/api/metadata-clustering/runs`, {credentials: 'include'});
+      if (r.ok) setHistory((await r.json()).items || []);
+    } catch {
+      /* history is optional */
+    }
+  }, []);
 
   const loadStatus = useCallback(async () => {
     try {
       const r = await fetch(`${apiUrl}/api/metadata-clustering/status`, {credentials: 'include'});
+      // 401: no session. 403: an expired session, or a user who is not an admin.
+      if (r.status === 401 || (r.status === 403 && await sessionIsGone())) {
+        setNeedsLogin(true);
+        return null;
+      }
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const s: JobState = await r.json();
       setJob(s);
@@ -89,7 +138,10 @@ export default function MetadataClusteringPage() {
     const tick = async () => {
       const s = await loadStatus();
       if (s?.running) timer = setTimeout(tick, 4000);
-      else if (s?.has_results) loadResults().catch(e => setError(e.message));
+      else {
+        loadHistory();
+        if (s?.has_results) loadResults().catch(e => setError(e.message));
+      }
     };
     tick();
     return () => clearTimeout(timer);
@@ -117,6 +169,29 @@ export default function MetadataClusteringPage() {
       setStarting(false);
     }
   };
+
+  // Rebuild the theme vocabulary and assignments from the stored results (no re-judging).
+  const rebuildThemes = async () => {
+    setStarting(true);
+    setError(null);
+    try {
+      const r = await fetch(`${apiUrl}/api/metadata-clustering/rebuild-themes`, {method: 'POST', credentials: 'include'});
+      if (!r.ok) {
+        const body = await r.json().catch(() => ({}));
+        throw new Error(body.detail || `HTTP ${r.status}`);
+      }
+      await loadStatus();
+    } catch (e: any) {
+      setError(e.message);
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  const themeLabels = useMemo(
+    () => Object.fromEntries((results?.themes?.themes || []).map(t => [t.id, t.label])) as Record<string, string>,
+    [results]
+  );
 
   const cohorts = useMemo(
     () => Array.from(new Set((results?.elements || []).map(e => e.cohort))).sort((a, b) => a.localeCompare(b)),
@@ -153,6 +228,7 @@ export default function MetadataClusteringPage() {
     return out;
   };
 
+  if (needsLogin) return <LoginPrompt message="Authenticate to access this page (administrators only)" />;
   if (job && job.is_admin === false) {
     return (
       <div className="container mx-auto p-6">
@@ -204,6 +280,10 @@ export default function MetadataClusteringPage() {
               {job?.running ? <span className="loading loading-spinner loading-sm" /> : <Play size={16} />}
               {job?.running ? 'Running…' : results ? 'Run again' : 'Run'}
             </button>
+            <button className="btn btn-outline btn-sm" onClick={rebuildThemes} disabled={starting || !!job?.running || !results}
+                    title="Keep the AI verdicts and explanations; drop field-name tags, rebuild the theme vocabulary in batches and re-assign every match from it. Minutes, not an hour.">
+              <Layers size={14} /> Rebuild themes only
+            </button>
             <button className="btn btn-ghost btn-sm" onClick={() => loadStatus()} title="Refresh status">
               <RefreshCw size={14} />
             </button>
@@ -227,16 +307,56 @@ export default function MetadataClusteringPage() {
                   {job.lexical_matches !== undefined ? ` · ${job.lexical_matches} lexical pairs` : ''}
                   {job.phase === 'ai' && job.elements ? ` · AI ${job.ai_done ?? 0}/${job.elements}` : ''}
                   {job.ai_failed ? ` (${job.ai_failed} failed)` : ''}
+                  {job.phase === 'terms' ? ` · common terms judged ${job.terms_done ?? 0}/${job.terms_total ?? '?'} calls` : ''}
+                  {job.phase === 'themes' ? ` · vocabulary batch ${job.vocab_done ?? 0}/${job.vocab_total ?? '?'}` : ''}
+                  {job.phase === 'assign' ? ` · theme assignment ${job.assign_done ?? 0}/${job.assign_total ?? '?'} calls` : ''}
+                  {job.kind === 'rebuild-themes' ? ' (themes rebuilt from the stored results)' : ''}
                 </span>
               </div>
               {job.phase === 'ai' && job.elements ? (
                 <progress className="progress progress-primary w-full mt-2" value={job.ai_done ?? 0} max={job.elements} />
+              ) : job.phase === 'terms' && job.terms_total ? (
+                <progress className="progress progress-primary w-full mt-2" value={job.terms_done ?? 0} max={job.terms_total} />
+              ) : job.phase === 'themes' && job.vocab_total ? (
+                <progress className="progress progress-primary w-full mt-2" value={job.vocab_done ?? 0} max={job.vocab_total} />
+              ) : job.phase === 'assign' && job.assign_total ? (
+                <progress className="progress progress-primary w-full mt-2" value={job.assign_done ?? 0} max={job.assign_total} />
               ) : null}
               <p className="text-xs text-base-content/50 mt-1">Started {job.started ? new Date(job.started).toLocaleString() : ''} by {job.started_by}</p>
             </div>
           )}
           {job?.phase === 'failed' && job.error && (
             <div className="alert alert-error mt-3 text-sm">Last run failed: {job.error}</div>
+          )}
+          {job?.running && (
+            <p className="text-xs text-base-content/50 mt-1">
+              The job runs on the server and does not need this page to stay open. A run that makes no progress for {job.stall_minutes ?? 15} minutes is marked failed.
+            </p>
+          )}
+          {history.length > 0 && (
+            <details className="mt-3 text-sm">
+              <summary className="cursor-pointer text-base-content/70">Previous runs ({history.length})</summary>
+              <div className="overflow-x-auto mt-2">
+                <table className="table table-xs">
+                  <thead><tr><th>Started</th><th>Status</th><th>Duration</th><th>Studies</th><th>Elements</th><th>Pairs (both / lexical / AI)</th><th>Model</th><th>By</th><th>Instructions</th></tr></thead>
+                  <tbody>
+                    {history.map((h, i) => (
+                      <tr key={i}>
+                        <td className="whitespace-nowrap">{h.started ? new Date(h.started).toLocaleString() : ''}</td>
+                        <td><span className={`badge badge-sm ${h.status === 'done' ? 'badge-success' : 'badge-error'}`} title={h.error || undefined}>{h.status}</span></td>
+                        <td>{h.duration_seconds != null ? `${h.duration_seconds}s` : h.finished && h.started ? `${Math.round((new Date(h.finished).getTime() - new Date(h.started).getTime()) / 1000)}s` : ''}</td>
+                        <td>{h.counts?.cohorts ?? ''}</td>
+                        <td>{h.counts?.elements ?? (h.ai_done != null && h.elements ? `${h.ai_done}/${h.elements} judged` : h.elements ?? '')}</td>
+                        <td>{h.counts ? `${h.counts.pairs} (${h.counts.both} / ${h.counts.lexical} / ${h.counts.ai})` : ''}</td>
+                        <td className="text-xs">{h.model || ''}</td>
+                        <td className="text-xs">{h.started_by || ''}</td>
+                        <td className="text-xs max-w-xs truncate" title={h.instructions || undefined}>{h.instructions || ''}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </details>
           )}
           {error && <div className="alert alert-error mt-3 text-sm">{error}</div>}
         </div>
@@ -249,6 +369,25 @@ export default function MetadataClusteringPage() {
 
       {results && (
         <>
+          <div className="flex flex-wrap gap-2 mb-3 text-sm">
+            <Link href="/metadata-heatmap" className="btn btn-sm btn-outline">Open the metadata heatmap</Link>
+            <Link href="/metadata-constellation" className="btn btn-sm btn-outline">Open the constellation</Link>
+            <span className="text-base-content/50 self-center">
+              Theme views of these results (studies x themes, and studies linked by shared themes).
+              {results.themes?.themes ? ` Vocabulary: ${results.themes.themes.length} themes under ${results.themes.parents.length} parents` : ''}
+              {results.themes_rebuilt ? `, rebuilt ${new Date(results.themes_rebuilt).toLocaleString()}` : ''}.
+            </span>
+          </div>
+          {results.themes?.themes && (
+            <details className="collapse collapse-arrow bg-base-200 shadow mb-4">
+              <summary className="collapse-title font-semibold">
+                Manage the theme vocabulary <span className="text-sm font-normal text-base-content/60">(rename, move, merge, nest, hide; two levels: groups and themes)</span>
+              </summary>
+              <div className="collapse-content">
+                <ThemeVocabularyManager onChanged={() => loadResults().catch(e => setError(e.message))} />
+              </div>
+            </details>
+          )}
           <div className="stats stats-vertical sm:stats-horizontal shadow mb-4 w-full">
             <div className="stat py-3">
               <div className="stat-title">Studies</div>
@@ -322,7 +461,7 @@ export default function MetadataClusteringPage() {
                       <span className="badge badge-sm ml-auto">{matchesOf(e.id).filter(m => !aiOnly || m.source === 'ai').length}</span>
                     </div>
                     <p className="text-sm whitespace-pre-wrap bg-base-200 rounded p-2 mb-2">{e.text}</p>
-                    <MatchList matches={matchesOf(e.id)} aiOnly={aiOnly} emptyText="No matches in other studies." />
+                    <MatchList matches={matchesOf(e.id)} aiOnly={aiOnly} emptyText="No matches in other studies." themeLabels={themeLabels} />
                   </div>
                 </div>
               ))}
@@ -333,6 +472,7 @@ export default function MetadataClusteringPage() {
             <PairTable
               title={fieldLabel[field] || field}
               pairs={pairsFor((a, m) => (a.field === field || m.field === field) && (!aiOnly || m.source === 'ai'))}
+              themeLabels={themeLabels}
             />
           )}
 
@@ -340,6 +480,7 @@ export default function MetadataClusteringPage() {
             <PairTable
               title="Matches found by the AI pass only"
               pairs={pairsFor((_a, m) => m.source === 'ai')}
+              themeLabels={themeLabels}
             />
           )}
 
@@ -359,7 +500,7 @@ export default function MetadataClusteringPage() {
   );
 }
 
-function PairTable({title, pairs}: {title: string; pairs: {a: MetadataElement; m: MetadataMatch}[]}) {
+function PairTable({title, pairs, themeLabels}: {title: string; pairs: {a: MetadataElement; m: MetadataMatch}[]; themeLabels?: Record<string, string>}) {
   if (pairs.length === 0) return <p className="italic text-base-content/60">No pairs for {title}.</p>;
   return (
     <div>
@@ -387,7 +528,7 @@ function PairTable({title, pairs}: {title: string; pairs: {a: MetadataElement; m
                 <td className="min-w-[10rem]">
                   <SourceBadge source={m.source} strength={m.ai_strength} />
                   <div className="text-xs text-base-content/50 mt-1">lexical {Math.round(m.score * 100)}%</div>
-                  {m.ai_reason && <div className="text-xs mt-1">{m.ai_reason}</div>}
+                  <AiExplanation m={m} themeLabels={themeLabels} className="mt-1" />
                 </td>
               </tr>
             ))}

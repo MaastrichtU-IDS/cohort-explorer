@@ -24,6 +24,8 @@ import {
   streamRoomExplanation
 } from '@/components/ai/chatClient';
 import {DcrGraph, KIND_STYLE, neighbourhood} from '@/components/DcrGraph';
+import {DcrGraphOverlay, DcrParticipantLite} from '@/components/DcrGraphOverlay';
+import {ExplainText} from '@/components/ai/ExplainText';
 import type {RoomNode} from '@/components/ai/chatClient';
 
 // The picker value for the whole-room view (the default when the overlay opens).
@@ -337,7 +339,7 @@ function NodeExplainer({
                 ) : (
                   <div key={i} className="flex justify-start">
                     <div className="rounded-2xl px-4 py-2 max-w-[92%] text-sm bg-base-200">
-                      {m.content ? <RichText text={m.content} /> : <TypingDots />}
+                      {m.content ? <ExplainText text={m.content} room={null} /> : <TypingDots />}
                     </div>
                   </div>
                 )
@@ -401,7 +403,8 @@ function RoomExplainer({
   resumeConversationId,
   session,
   onSession,
-  onOpenNode
+  onOpenNode,
+  onOpenFullGraph
 }: {
   dcrId: string;
   dcrTitle: string;
@@ -413,6 +416,7 @@ function RoomExplainer({
   session?: Session;
   onSession: (s: Session) => void;
   onOpenNode: (name: string) => void;
+  onOpenFullGraph: () => void;
 }) {
   const [messages, setMessages] = useState<ChatMessage[]>(session?.messages || []);
   const [streaming, setStreaming] = useState(false);
@@ -518,7 +522,7 @@ function RoomExplainer({
   const exits = room?.exits || [];
 
   return (
-    <div className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-base-300">
+    <div className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] divide-y md:divide-y-0 md:divide-x divide-base-300">
       {/* ---- graph ---- */}
       <section className="min-h-0 flex flex-col">
         {!room && !loadError && (
@@ -531,7 +535,15 @@ function RoomExplainer({
             <AlertTriangle size={16} /> <span>{loadError}</span>
           </div>
         )}
-        {room && <DcrGraph room={room} onSelect={name => onOpenNode(name)} />}
+        {room && (
+          <>
+            <div className="min-h-0 flex-1 flex flex-col"><DcrGraph room={room} onSelect={name => onOpenNode(name)} mini /></div>
+            <div className="px-3 py-2 text-[11px] text-base-content/60 border-t border-base-300 flex items-center gap-2 flex-wrap">
+              <span>Map of the room: hover a shape for its name, click a compute node to open it.</span>
+              <button className="btn btn-xs btn-outline ml-auto" onClick={onOpenFullGraph}>Open the full node graph</button>
+            </div>
+          </>
+        )}
       </section>
 
       {/* ---- explanation + chat ---- */}
@@ -568,7 +580,7 @@ function RoomExplainer({
             ) : (
               <div key={i} className="flex justify-start">
                 <div className="rounded-2xl px-4 py-2 max-w-[92%] text-sm bg-base-200">
-                  {m.content ? <RichText text={m.content} /> : <TypingDots />}
+                  {m.content ? <ExplainText text={m.content} room={room} onOpenNode={onOpenNode} /> : <TypingDots />}
                 </div>
               </div>
             )
@@ -826,7 +838,7 @@ function NodeIoExplainer({
             ) : (
               <div key={i} className="flex justify-start">
                 <div className="rounded-2xl px-4 py-2 max-w-[92%] text-sm bg-base-200">
-                  {m.content ? <RichText text={m.content} /> : <TypingDots />}
+                  {m.content ? <ExplainText text={m.content} room={room} onOpenNode={onOpenNode} /> : <TypingDots />}
                 </div>
               </div>
             )
@@ -874,6 +886,7 @@ export function CodeExplainOverlay({
   nodes,
   initialNode,
   resumeConversationId,
+  participants,
   onClose
 }: {
   dcrId: string;
@@ -883,8 +896,11 @@ export function CodeExplainOverlay({
   initialNode?: string | null;
   // A stored conversation to continue; it belongs to initialNode.
   resumeConversationId?: string | null;
+  // The room's participants with their per-node permissions, for the full node graph.
+  participants?: DcrParticipantLite[];
   onClose: () => void;
 }) {
+  const [fullGraph, setFullGraph] = useState(false);
   // Opens on the whole-room view unless a node (or a stored node conversation) was asked for.
   const [node, setNode] = useState<string>(initialNode && nodes.includes(initialNode) ? initialNode : ROOM_VIEW);
   // For a node: 'io' (inputs and outputs, the default) or 'code' (the script, explained line by line).
@@ -943,10 +959,6 @@ export function CodeExplainOverlay({
             <div className="min-w-0">
               <h3 className="font-bold">AI - Explain this data clean room</h3>
               <div className="text-xs text-base-content/60 truncate">{dcrTitle || 'Untitled DCR'}</div>
-              <div className="text-[11px] text-base-content/50 truncate">
-                Model: <span className="font-mono">{model || '…'}</span> ·{' '}
-                <LocalModelNote className="text-[11px] text-base-content/50" />
-              </div>
             </div>
             <button className="btn btn-sm btn-ghost btn-circle" onClick={onClose} aria-label="Close">
               <X size={18} />
@@ -958,7 +970,7 @@ export function CodeExplainOverlay({
                 <ArrowLeft size={14} /> Room graph
               </button>
             )}
-          <label className="block w-[30%] min-w-[16rem]">
+          <label className="block w-auto min-w-[16rem] max-w-full">
             <span className="block text-center text-xs font-semibold text-base-content/70 mb-1">{node === ROOM_VIEW ? 'View' : 'Compute node'}</span>
             {/* Same blue as the concept-code tags on the explore page; custom, bold chevron. */}
             <select
@@ -1008,8 +1020,16 @@ export function CodeExplainOverlay({
             session={sessions.current[ROOM_VIEW]}
             onSession={saveSession}
             onOpenNode={openNode}
+            onOpenFullGraph={() => setFullGraph(true)}
           />
         )}
+        {fullGraph && (
+          <DcrGraphOverlay dcrId={dcrId} dcrTitle={dcrTitle} participants={participants || []} onClose={() => setFullGraph(false)} />
+        )}
+        <div className="px-5 py-1.5 border-t border-base-300 text-[11px] text-base-content/50 text-right truncate">
+          Model: <span className="font-mono">{model || '…'}</span> ·{' '}
+          <LocalModelNote className="text-[11px] text-base-content/50" />
+        </div>
         {node && node !== ROOM_VIEW && mode === 'io' && (
           <NodeIoExplainer
             key={`${node}::io`}

@@ -20,6 +20,8 @@ from src.decentriq import router as decentriq_router
 from src.dcr_results import router as dcr_results_router
 from src.decentriq import refresh_dcr_history
 from src.eda_counts import router as eda_counts_router
+from src.suspect_values import router as suspect_values_router
+from src.data_quality import router as data_quality_router
 from src.explore import router as explore_router
 from src.mapping import router as mapping_router
 from src.mapping_maintenance import router as mapping_maintenance_router
@@ -85,6 +87,8 @@ app = FastAPI(
 
 app.include_router(explore_router, tags=["explore"])
 app.include_router(eda_counts_router, tags=["explore"])
+app.include_router(suspect_values_router, prefix="/api", tags=["admin"])
+app.include_router(data_quality_router, prefix="/api", tags=["admin"])
 app.include_router(mapping_router, prefix="/api", tags=["mapping"])
 app.include_router(data_analysis_router, prefix="/api", tags=["data-analysis"])
 app.include_router(data_analysis_bare_router, tags=["data-analysis"])
@@ -110,7 +114,9 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["X-Chat-Context"],
+    # X-Filename: cached mapping downloads (CSV or the JSON folding of a pair);
+    # X-EDA-Version: which EDA format /cohort-eda-output served.
+    expose_headers=["X-Chat-Context", "Content-Disposition", "X-Export-Filename", "X-Filename", "X-EDA-Version"],
 )
 
 

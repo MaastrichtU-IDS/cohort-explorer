@@ -1,4 +1,4 @@
-from typing import Any
+from typing import Any, Optional
 import logging
 
 import requests
@@ -21,6 +21,7 @@ from fastapi import Body
 from fastapi.responses import StreamingResponse, JSONResponse
 import io
 import os
+import time
 import sys
 import json
 import glob
@@ -359,13 +360,19 @@ async def get_available_mapping_files(
 @router.get("/get-cached-mapping-file/{filename}")
 async def get_cached_mapping_file(
     filename: str,
+    format: Optional[str] = Query(None, description="'json' converts a cached CSV into the JSON a mapping run writes"),
+    source: Optional[str] = Query(None),
+    target: Optional[str] = Query(None),
     user: Any = Depends(get_current_user),
 ):
-    """Return the JSON content of a cached mapping file by filename.
-    
-    Returns the raw JSON directly (not wrapped in another JSON envelope)
-    to avoid double-serialization overhead on large files.
-    The filename is returned via the X-Filename response header.
+    """Return a cached mapping file by filename, as stored (CSV or JSON).
+
+    With ?format=json a cached pair CSV is folded into the JSON the mapping
+    run writes for a source and its targets (see _combine_cross_mapping_json
+    in CohortVarLinker.main): keyed by source variable, each with "from" and a
+    "mappings" list carrying target_study and every CSV column but "source".
+    The source and target names come from the query, else from the filename.
+    The content is returned raw, with the filename in the X-Filename header.
     """
     from CohortVarLinker.src.config import settings as cohort_linker_settings
     
@@ -380,6 +387,29 @@ async def get_cached_mapping_file(
     if safe_filename.endswith('.meta.json'):
         raise HTTPException(status_code=400, detail="Cannot download sidecar meta files directly")
     
+    if safe_filename.endswith('.csv') and (format or "").lower() == "json":
+        import pandas as pd
+        stem = safe_filename[:-len('.csv')]
+        parts = stem.split('_')
+        src = (source or (parts[0] if parts else stem)).strip()
+        tgt = (target or (parts[1] if len(parts) > 1 else "")).strip()
+        df = pd.read_csv(filepath)
+        df = df.astype(object).where(pd.notna(df), None)
+        mappings: dict[str, list] = {}
+        for row in df.to_dict(orient="records"):
+            src_var = str(row.get("source") or "").strip()
+            if not src_var:
+                continue
+            mappings.setdefault(src_var, []).append(
+                {"target_study": tgt, **{k: v for k, v in row.items() if k != "source"}})
+        payload = {k: {"from": src, "mappings": v} for k, v in mappings.items()}
+        json_name = stem + ".json"
+        return Response(
+            content=json.dumps(payload, indent=2, ensure_ascii=False, default=str),
+            media_type="application/json",
+            headers={"X-Filename": json_name, "Access-Control-Expose-Headers": "X-Filename"},
+        )
+
     with open(filepath, 'r', encoding='utf-8') as f:
         file_content = f.read()
     
@@ -428,7 +458,8 @@ async def generate_mapping(
     target_names = [t[0] for t in target_studies]
 
     # generate_mapping_csv only compares cached CSVs against the dictionaries;
-    # drop the ones that predate a graph or vector-index rebuild so it recomputes them.
+    # retire the ones that predate a graph or vector-index rebuild (moved to the
+    # replaced_due_to_new_dictionary subfolder) so it recomputes them.
     from src.mapping_maintenance import invalidate_stale_mapping_caches
     invalidate_stale_mapping_caches(source_study, target_names)
 
@@ -496,6 +527,69 @@ async def generate_mapping(
              f"No mapping output file found for {source_study}",
              ctx={"source": source_study, "targets": list(target_lowers)})
     return JSONResponse(status_code=404, content={"error": "Cache error. Mapping file not found."})
+
+
+@router.post("/recompute-mapping-pair")
+async def recompute_mapping_pair(
+    source_study: str = Body(...),
+    target_study: str = Body(...),
+    user: Any = Depends(get_current_user),
+):
+    """Recompute one cached pair, ignoring its cached CSV.
+
+    The pair is forced through generate_mapping_csv with force_targets, so a
+    target that belongs to a study family does not drag its siblings along.
+    The cached CSV is replaced only when the new run completes with rows; a
+    failed or empty run leaves the previous file untouched and reports so.
+    """
+    from CohortVarLinker.main import generate_mapping_csv, find_cached_csv
+    from CohortVarLinker.src.config import settings as cohort_linker_settings
+
+    source_study = source_study.strip().lower()
+    target_study = target_study.strip().lower()
+    if not source_study or not target_study:
+        raise HTTPException(status_code=400, detail="source_study and target_study are required")
+    if source_study == target_study:
+        raise HTTPException(status_code=400, detail="A study cannot be mapped onto itself")
+
+    with MappingRun(PROCESS_CVL, source=source_study, targets=[target_study],
+                    user=user.get("email", "unknown")):
+        from CohortVarLinker.src import llm_decisions
+        llm_decisions.set_context(requested_by=user.get("email"))
+        log_main(PROCESS_CVL, "recompute_pair",
+                 f"Forced recompute of {source_study} -> {target_study}",
+                 ctx={"source": source_study, "target": target_study,
+                      "user": user.get("email")})
+        started = time.time()
+        cache_info = generate_mapping_csv(source_study, [[target_study, False]],
+                                          force_targets=[target_study])
+
+    computed = cache_info.get("computed_pairs") or []
+    if target_study not in computed:
+        # The pair was skipped (same family as the source) or taken from a
+        # fresher cache written by a concurrent run; nothing was recomputed.
+        skipped = [p["target"] for p in cache_info.get("skipped_pairs") or []]
+        detail = (f"{source_study} -> {target_study} was not recomputed: same study family as the source."
+                  if target_study in skipped else
+                  f"{source_study} -> {target_study} was not recomputed: another run refreshed it meanwhile.")
+        return JSONResponse(status_code=409, content={"error": detail, "cache_info": cache_info})
+
+    # A run with no rows writes nothing, so the previous CSV (if any) is still
+    # there: only a file newer than the run start is the recomputed one.
+    csv_path = find_cached_csv(source_study, target_study, cohort_linker_settings.output_dir)
+    if csv_path is None or os.path.getmtime(csv_path) < started:
+        detail = (f"The recompute of {source_study} -> {target_study} produced no mappings; "
+                  + ("the previous cached file was kept." if csv_path else "nothing was cached."))
+        return JSONResponse(status_code=422, content={"error": detail, "no_mappings": True,
+                                                      "cache_info": cache_info})
+
+    return JSONResponse(content={
+        "source": source_study,
+        "target": target_study,
+        "filename": os.path.basename(csv_path),
+        "duration_seconds": cache_info.get("duration_seconds"),
+        "cache_info": cache_info,
+    })
 
 
 @router.get("/mapping-activity-log")

@@ -346,8 +346,6 @@ _ONTOLOGY_TERM_IRIS = {
     "kurtosis": OBO + "STATO_0000178",  # kurtosis
     "chi_square_test_statistic": OBO + "STATO_0000030",  # Chi-Squared statistic
     "wilks_shapiro_test": OBO + "OBCS_0000013",  # test statistic (Shapiro-Wilk W)
-    "normality_test": OBO + "STATO_0000700",  # p-value (of the normality test; EDA reports it with the Shapiro-Wilk W)
-    "shapiro_wilk_test": OBO + "STATO_0000077",  # Shapiro-Wilk test (process; outputs the W statistic and the normality p-value)
     "frequency_distribution": OBO + "OBCS_0000068",  # frequency distribution
     "data_visualization_process": OBO + "OBI_0200111",  # data visualization
     "bar_chart": OBO + "STATO_0000166",  # bar chart
@@ -392,18 +390,7 @@ _ONTOLOGY_TERM_IRIS = {
     "age_group_inclusion_criterion": OBO + "OBI_0002555",  # age group inclusion criterion
     "health_status_inclusion_criterion": OBO + "OBI_0002453",  # health status inclusion criterion
     "surgical_procedure_history_exclusion_criterion": OBO + "CMEO_0000069",  # surgical procedure history exclusion criterion
-    "clinically_relevant_exposure_exclusion_criterion": OBO + "CMEO_0000070",  # medical exposure exclusion criterion
-    "need_for_surgery_exclusion_criterion": OBO + "CMEO_0000070",  # medical exposure exclusion criterion (scheduled intervention)
-    "sex_inclusion_criterion": OBO + "OBI_0002561",  # sex inclusion criterion
-    "use_of_medication_inclusion_criterion": OBO + "OBI_0002558",  # use of medication inclusion criterion
-    "hospital_patient_inclusion_criterion": OBO + "OBI_0002559",  # hospital patient inclusion criterion
-    "bmi_range_inclusion_criterion": OBO + "OBI_0002428",  # BMI range inclusion criterion
-    "clinically_relevant_exposure_inclusion_criterion": OBO + "OBI_0002455",  # clinically relevant exposure inclusion criterion
-    "bmi_range_exclusion_criterion": OBO + "CMEO_0000087",  # BMI range exclusion criterion
-    "limited_life_expectancy_exclusion_criterion": OBO + "CMEO_0000088",  # limited life expectancy exclusion criterion
-    "health_status_exclusion_criterion": OBO + "CMEO_0000089",  # health status exclusion criterion
-    "single_arm_cross_over_design": OBO + "OBI_0500003",  # cross over design
-    "age_distribution": OBO + "CMEO_0000090",  # age distribution
+    "clinically_relevant_exposure_exclusion_criterion": OBO + "CMEO_0000070",  # clinical exposure exclusion criterion
     "minimum_age_value_specification": OBO + "OBI_0002556",  # minimum age value specification
     "maximum_age_value_specification": OBO + "OBI_0002557",  # maximum age value specification
     "human_subject_enrollment": OBO + "OBI_0600004",  # human subject enrollment
@@ -433,7 +420,6 @@ _ONTOLOGY_TERM_IRIS = {
     "has_value": OBO + "STATO_0000129",  # has value (replaces obsolete CMEO:0000082)
     "concretizes": OBO + "RO_0000059",  # concretizes
     "is_concretized_by": OBO + "RO_0000058",  # is concretized as
-    "executes": OBO + "STATO_0000102",  # executes (planned process -> plan specification it carries out)
     "denotes": OBO + "IAO_0000219",  # denotes
     "is_denoted_by": OBO + "IAO_0000235",  # denoted by
     "is_about": OBO + "IAO_0000136",  # is about
@@ -471,7 +457,8 @@ _ONTOLOGY_TERM_IRIS = {
 
 # Names used in the code that have no ontology class. They resolve to CMEO_KG + name.
 _LOCAL_TERMS = {
-    "bin_edges", "number_of_bins",
+    "age_distribution", "bin_edges", "number_of_bins", "normality_test",
+    "data_use_permission_assignment", "has_omop_id",
 }
 
 # DUO terms by label, so DUO policies and modifiers get the real DUO class.
@@ -596,8 +583,8 @@ STUDY_TYPES = {
     "retrospective study design": term_iri("retrospective_study_design"),
     # no ontology class: KG-local
     "federated database": URIRef(CMEO_KG + "federated_database"),
-    "single arm cross over design": term_iri("single_arm_cross_over_design"),
-    "single arm cross over randomized intervention": term_iri("single_arm_cross_over_design"),
+    "single arm cross over design": URIRef(CMEO_KG + "single_arm_cross_over_design"),
+    "single arm cross over randomized intervention": URIRef(CMEO_KG + "single_arm_cross_over_design"),
 }
 
 
@@ -616,6 +603,7 @@ def normalize_text(text: str) -> str:
     text = text.lower().strip().replace(" ", "_").replace("/", "_") \
                .replace(":", "_").replace('[', '').replace(']', '')
     return urllib.parse.quote(text, safe='_-')
+
 
 # def publish_graph_in_chunks(g: Graph, graph_uri: str | None = None, chunk_size: int = 50000) -> bool:
 #     """
@@ -2161,8 +2149,10 @@ def apply_rules(domain, mapping_relation, src_info, tgt_info):
 
 
 def get_member_studies(study_name: str) -> List[str]:
-    """Studies whose design is part of this study's design, or that this study's design is part of."""
-    has_part, part_of = f"<{term_iri('has_part')}>", f"<{term_iri('part_of')}>"
+    # Reads studies_metadata. cohort-explorer's backend/src/upload.py does not yet
+    # write "part of study" links, nor the term_iri() IRIs; see the note on
+    # study_kg.generate_studies_kg.
+    has_member, member_of = f"<{term_iri('has_member')}>", f"<{term_iri('member_of')}>"
     query = f"""PREFIX dc:   <http://purl.org/dc/elements/1.1/>
 
                     SELECT DISTINCT ?related_study
@@ -2170,14 +2160,24 @@ def get_member_studies(study_name: str) -> List[str]:
                     GRAPH <https://w3id.org/CMEO/graph/studies_metadata> {{
                         # anchor the index study
                         ?study_design  dc:identifier ?study_name.
-                        VALUES (?study_name) {{ ("{study_name}") }}
-                        # parthood in both directions, between study designs only (not protocols)
-                        ?study_design ({has_part}|^{part_of}|{part_of}|^{has_part}) ?related_study .
-                        ?related_study dc:identifier ?related_name .
+                        # Study names reach us lowercased; dc:identifier keeps the spreadsheet case.
+                        FILTER(LCASE(STR(?study_name)) = "{str(study_name).strip().lower()}")
+                        # membership in BOTH directions
+                        {{
+                        ?study_design {has_member} ?related_study .
+                        }} UNION {{
+                        ?related_study {has_member} ?study_design .
+                        }} UNION {{
+                         ?study_design {member_of} ?related_study .
+                        }} UNION {{
+                        ?related_study {member_of} ?study_design .
+                        }}
+                        # ensure the target is a study and not the same as the anchor
                         FILTER(?related_study != ?study_design)
                     }}
                     }}
-            """            
+            """
+            
     query_endpoint = SPARQLWrapper(settings.query_endpoint)
     query_endpoint.setReturnFormat(JSON)
     query_endpoint.setQuery(query)
@@ -2185,8 +2185,9 @@ def get_member_studies(study_name: str) -> List[str]:
     studies_uris = []
     if results["results"]["bindings"]:
         for result in results["results"]["bindings"]:
-            related_study_uri = result["related_study"]["value"].split("/")[-2]
-            studies_uris.append(related_study_uri)
+            related_study_uri = result["related_study"]["value"].split("/")[-2].lower()
+            if related_study_uri not in studies_uris:
+                studies_uris.append(related_study_uri)
             
     return studies_uris
     
@@ -2363,6 +2364,35 @@ def publish_graph_to_endpoint(g: Graph, graph_uri: str | None = None) -> bool:
         print(f"Failed to upload data: {response.status_code}, {response.text}")
     return response.ok
 
+def find_related_studies(study_name:str) -> list[str]:
+    has_part, part_of = f"<{term_iri('has_part')}>", f"<{term_iri('part_of')}>"
+    query = f"""
+
+    PREFIX dc:  <http://purl.org/dc/elements/1.1/>
+
+    SELECT DISTINCT ?parent_name
+    WHERE {{
+    GRAPH <https://w3id.org/CMEO/graph/studies_metadata> {{
+        VALUES (?q) { (study_name) }
+        ?design dc:identifier ?study_name .
+        FILTER(LCASE(STR(?study_name)) = LCASE(?q))
+
+        # Only true parents of the design (protocol is not linked this way)
+        ?design ({has_part}|{part_of}) ?parent_design .
+        ?parent_design dc:identifier ?parent_name .
+    }}
+    }}
+    """
+    sparql = SPARQLWrapper(settings.query_endpoint)
+    sparql.setReturnFormat(JSON)
+    sparql.setQuery(query)
+    results = sparql.query().convert()
+    
+    related_studies = []
+    if results['results']['bindings']:
+        for binding in results['results']['bindings']:
+            related_studies.append(binding['parent_name']['value'])
+    return related_studies
 def load_dictionary( filepath=None) -> pd.DataFrame:
         """Loads the input dataset."""
         if filepath.endswith('.sav'):

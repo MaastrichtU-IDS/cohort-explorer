@@ -3,7 +3,6 @@
 import React, {useState, useMemo, useEffect, useCallback} from 'react';
 import {useRouter} from 'next/router';
 import {useCohorts} from '@/components/CohortsContext';
-import {CohortMetadataMatchesPanel} from '@/components/MetadataMatches';
 import FilterByMetadata from '@/components/FilterByMetadata';
 import {Cohort} from '@/types';
 import VariablesList from '@/components/VariablesList';
@@ -22,7 +21,18 @@ import VariableGraphModal from '@/components/VariableGraphModal';
 import {parseEdaJson} from '@/utils/edaParsing';
 import AutocompleteConcept from '@/components/AutocompleteConcept';
 import {InfoIcon} from '@/components/Icons';
+import {fetchEdaOutput} from '@/utils/variableStats';
 import LoginPrompt from '@/components/LoginPrompt';
+import {ExploreDataQualityTab} from '@/components/DataQualityIssues';
+
+// "2026-11-13" (ISO date from the cache) -> "13.11.2026" (dd.mm.yyyy); when the
+// file does not exist the caller's wording for "missing" is shown instead.
+const formatFileDate = (iso?: string | null, missing = 'not available'): string => {
+  if (!iso) return missing;
+  const [y, m, d] = iso.split('-');
+  return y && m && d ? `${d}.${m}.${y}` : iso;
+};
+
 
 // Helper component to render highlighted text
 const HighlightedText = ({text, searchTerms, searchMode, noHighlight}: {text: string, searchTerms: string[], searchMode?: 'or' | 'and' | 'exact', noHighlight?: boolean}) => {
@@ -212,7 +222,8 @@ const SearchResultsTable = React.memo(({cohortsData, searchTerms, searchMode, se
                             }}
                           >
                             <HighlightedText text={varName} searchTerms={searchTerms} searchMode={searchMode} noHighlight />
-                            <span className="ml-0.5">📊</span>
+                            <span className="ml-1 text-base leading-none">📊</span>
+                            <span className="ml-1 text-[10px] font-medium">summary statistics</span>
                           </span>
                         ) : (
                           <span key={idx} className="badge badge-sm badge-outline">
@@ -506,7 +517,7 @@ const CohortSearchResults = ({ cohortId, cohortData, searchTerms, searchMode }: 
     let alive = true;
     (async () => {
       try {
-        const res = await fetch(`/api/cohort-eda-output/${encodeURIComponent(cohortId)}`);
+        const res = await fetchEdaOutput(cohortId);
         if (!res.ok) {
           if (alive) setStatsVars(new Set());
           return;
@@ -686,13 +697,14 @@ const CohortSearchResults = ({ cohortId, cohortData, searchTerms, searchMode }: 
                     </button>
                     {hasStats(variable.var_name) && (
                       <button
-                        className="btn-sm rounded-lg bg-teal-50 border border-teal-200 hover:bg-teal-100 dark:bg-teal-900/30 dark:border-teal-700"
+                        className="btn-sm rounded-lg bg-teal-50 border border-teal-200 hover:bg-teal-100 dark:bg-teal-900/30 dark:border-teal-700 inline-flex items-center gap-1.5 px-2"
                         title="Summary statistics available — click to view"
                         onClick={() => {
                           setOpenedGraphModal(variable.var_name);
                         }}
                       >
-                        📊
+                        <span className="text-xl leading-none">📊</span>
+                        <span className="text-xs font-medium text-teal-800 dark:text-teal-300">summary statistics</span>
                       </button>
                     )}
                   </div>
@@ -891,7 +903,17 @@ export default function CohortsList() {
   // State to track active sub-tab for each cohort ('metadata' | 'graphs' | 'list' | 'eda')
   // 'search' = the per-cohort search results ("Search Matches"), available
   // while that cohort's search box holds a query.
-  const [activeSubTab, setActiveSubTab] = useState<{[key: string]: 'metadata' | 'graphs' | 'list' | 'eda' | 'search'}>({});
+  const [activeSubTab, setActiveSubTab] = useState<{[key: string]: 'metadata' | 'graphs' | 'list' | 'eda' | 'search' | 'quality'}>({});
+  // Cohorts whose data quality tab this user may open: shared by an admin on the
+  // Data Quality Dashboard, and the user is a platform admin or one of the
+  // cohort's owners. The backend decides; nobody else gets the button.
+  const [qualityCohorts, setQualityCohorts] = useState<Set<string>>(new Set());
+  useEffect(() => {
+    fetch(`${apiUrl}/api/cohort-data-quality/access`, {credentials: 'include'})
+      .then(r => (r.ok ? r.json() : {cohorts: []}))
+      .then(d => setQualityCohorts(new Set(d.cohorts || [])))
+      .catch(() => setQualityCohorts(new Set()));
+  }, []);
   // State to track which cohorts have EDA data available
   const [edaAvailability, setEdaAvailability] = useState<{[key: string]: boolean}>({});
   // cohortId -> variables (lowercased) with summary statistics: marks matched
@@ -1202,7 +1224,7 @@ export default function CohortsList() {
         if (!isMounted) break;
         
         try {
-          const edaRes = await fetch(`/api/cohort-eda-output/${encodeURIComponent(cohortId)}`, { signal: abortController.signal, method: 'HEAD' }).catch(() => null);
+          const edaRes = await fetchEdaOutput(cohortId, { signal: abortController.signal, method: 'HEAD' }).catch(() => null);
           edaAvail[cohortId] = edaRes ? edaRes.ok : false;
         } catch (error: any) {
           if (error.name === 'AbortError') break;
@@ -1646,6 +1668,13 @@ export default function CohortsList() {
                       {cohortData.eda_version === 'v1' ? 'variable profiling v1' : `variable profiling & analyses ${cohortData.eda_version}`}
                     </span>
                   )}
+                  {/* The cohort has a shuffled sample on file (its date is in the cache). */}
+                  {cohortData.shuffled_sample_generated_at && (
+                    <span className="badge mx-1" style={{ backgroundColor: '#dbeafe', color: '#1e3a8a', border: '1px solid #bfdbfe' }}
+                          title={`Generated ${formatFileDate(cohortData.shuffled_sample_generated_at, '')}`}>
+                      shuffled sample available
+                    </span>
+                  )}
                   {/* Removed start date - end date tag as it's shown in the More Details section */}
                   {/* Removed contact email tags as they're shown in the More Details section */}
                 </div>
@@ -1700,6 +1729,24 @@ export default function CohortsList() {
                       >
                         Variables List
                       </button>
+                      {qualityCohorts.has(cohortData.cohort_id) && (
+                        <button
+                          onClick={(e: React.MouseEvent) => {
+                            e.stopPropagation();
+                            setActiveSubTab(prev => ({...prev, [cohortData.cohort_id]: 'quality'}));
+                          }}
+                          className={`btn btn-lg rounded-full flex-col gap-0 leading-tight ${
+                            activeSubTab[cohortData.cohort_id] === 'quality'
+                              ? 'bg-red-100 border-2 border-red-400 text-red-900 hover:bg-red-200 hover:border-red-400'
+                              : 'btn-outline border-2 border-red-300 text-red-900 hover:bg-red-50 hover:border-red-400 hover:text-red-900'
+                          }`}
+                          style={{ minWidth: '200px' }}
+                          title="Only the platform admins and this cohort's owners can see this"
+                        >
+                          <span>Data Quality Issues</span>
+                          <span className="text-[10px] font-normal opacity-70">admins &amp; cohort owners only</span>
+                        </button>
+                      )}
                       {edaAvailability[cohortData.cohort_id] && ['Aachen-HF', 'LUPS', 'PNH-N1', 'TIME-CHF'].includes(cohortData.cohort_id) && (
                         <button 
                           onClick={(e: React.MouseEvent) => {
@@ -2044,9 +2091,6 @@ export default function CohortsList() {
                   </div>
                 </div>
                 
-                {/* Matching metadata elements in other studies (metadata clustering) */}
-                <CohortMetadataMatchesPanel cohortId={cohortData.cohort_id} />
-
                 {/* Cohort Metadata Box */}
                 <div className="bg-white shadow-md rounded-lg p-4 mb-4">
                   <h3 className="text-lg font-semibold mb-3 border-b pb-2">More Details</h3>
@@ -2088,6 +2132,7 @@ export default function CohortsList() {
                       { label: 'Frequency of Data Collection', value: cohortData.data_collection_frequency },
                       { label: 'Dataset Format', value: (cohortData as any).dataset_format },
                       { label: 'Coding System', value: (cohortData as any).coding_system },
+                      { label: 'Available Data Types', value: cohortData.available_data_types },
                       { label: 'Anonymisation/Pseudonymization Technique', value: (cohortData as any).anonymisation_technique },
                       // Clinical context
                       { label: 'Interventions', value: cohortData.interventions },
@@ -2244,6 +2289,13 @@ export default function CohortsList() {
                     }
                     return null;
                   })()}
+
+                  {/* Dates of the files behind the cohort (from the server's file system, via the cache) */}
+                  <div className="mt-4 pt-4 border-t text-sm space-y-1">
+                    <p><strong>Data dictionary last updated:</strong> {formatFileDate(cohortData.dictionary_updated_at)}</p>
+                    <p><strong>Most recent EDA (variable profiling):</strong> {formatFileDate(cohortData.eda_updated_at)}</p>
+                    <p><strong>Shuffled sample generated:</strong> {formatFileDate(cohortData.shuffled_sample_generated_at, 'no shuffled sample available for this cohort')}</p>
+                  </div>
                 </div>
                   </>
                 )}
@@ -2295,6 +2347,11 @@ export default function CohortsList() {
                   </>
                 )}
                 
+                {/* Data quality issues: shared cohorts, admins and owners only */}
+                {activeSubTab[cohortData.cohort_id] === 'quality' && qualityCohorts.has(cohortData.cohort_id) && (
+                  <ExploreDataQualityTab cohort={cohortData.cohort_id} />
+                )}
+
                 {/* Variables List Only Tab Content */}
                 {activeSubTab[cohortData.cohort_id] === 'list' && (
                   <VariablesList 

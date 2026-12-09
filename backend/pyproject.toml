@@ -3,7 +3,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-requires-python = ">=3.9.2,<3.14"
+requires-python = ">=3.11, <3.14"
 version = "0.0.1"
 name = "cohort-explorer-backend"
 description = "Backend for the iCARE4CVD Cohort Explorer."
@@ -27,14 +27,14 @@ classifiers = [
 
 dependencies = [
     "numpy",  # numpy shim in omop_graph_nx.py handles numpy 2.x pickle compatibility
-    "decentriq-platform ==0.39.1",
+    "decentriq-platform ==0.42.1",
     "thefuzz",
     "curies",
     "pandas[excel,spss]",
     "pyarrow",
     "openpyxl",
     "fastapi",
-    "uvicorn",
+    "uvicorn>=0.37,<0.38",  # 0.37 is the first with --timeout-worker-healthcheck (Dockerfile)
     "python-multipart",
     "python-jose[cryptography]",
     "pyyaml !=6.0.0,!=5.4.0,!=5.4.1", # https://github.com/yaml/pyyaml/issues/724
@@ -65,12 +65,13 @@ dependencies = [
     "qdrant-client",
     "langchain-community >=0.2.0,<0.3",
     "faiss-cpu",
-    "langchain-together",
+    "langchain-together ==0.1.5",  # 0.0.2.post1 (which uv otherwise picks) has no ChatTogether, imported at startup via upload -> mapping_generation
     "simstring-fast",
     "langchain_ollama",
     "langchain_huggingface",
     "langchain_groq",
     "fastembed",
+    "pint ==0.24.4",  # CohortVarLinker/src/units.py: unit comparison; it raises at import time without pint
     # "fastembed-gpu",
     "onnxruntime <1.20",  # Pin to version compatible with Python 3.10
     # "adapters",  # removed: only a commented-out import used it, and it pinned

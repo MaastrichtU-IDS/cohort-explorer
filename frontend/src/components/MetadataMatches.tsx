@@ -1,12 +1,11 @@
 'use client';
 
-import React, {useEffect, useState} from 'react';
+import React from 'react';
 import Link from 'next/link';
-import {apiUrl} from '@/utils';
 
 /** One metadata element of a study (its study objective, a criterion, ...)
  *  with the matching elements found in other studies. Shape of
- *  /api/metadata-clustering/results and /api/metadata-clustering/cohort/{id}. */
+ *  /api/metadata-clustering/results. */
 export interface MetadataMatch {
   element_id: string;
   cohort: string;
@@ -20,7 +19,17 @@ export interface MetadataMatch {
   same_field: boolean;
   ai_strength: 'strong' | 'partial' | null;
   ai_reason: string | null;
+  /** The structured explanation (runs since Nov 2026): what both say, what differs, whether the match is in the content. */
+  ai_reason_parts?: {shared?: string; differs?: string; basis?: 'content' | 'field'} | null;
   ai_votes: number;
+  /** Raw tags from the pair pass, and the canonical theme ids chosen from the vocabulary. */
+  themes?: string[];
+  theme_ids?: string[];
+  /** Content terms found in both texts by the deterministic pass, and the ones the model judged informative. */
+  shared_terms?: string[] | null;
+  useful_terms?: string[] | null;
+  /** For outcome specifications: "primary outcome" | "secondary outcome" when both are, "outcome" when mixed. */
+  outcome_kind?: string | null;
 }
 
 export interface MetadataElement {
@@ -47,7 +56,7 @@ export function SourceBadge({source, strength}: {source: MetadataMatch['source']
   return (
     <span className={`badge badge-sm ${cls} whitespace-nowrap`} title={
       source === 'ai'
-        ? 'Found by the AI pass only; the lexical (text similarity) pass did not flag it'
+        ? 'Found by the AI pass only: the text-similarity pass did not flag it (same-field pairs need 55% similarity, cross-field pairs 75%). The AI read the content and matched it anyway.'
         : source === 'both'
           ? 'Found by both the lexical pass and the AI pass'
           : 'Found by the lexical (text similarity) pass; the AI did not confirm it'
@@ -57,12 +66,71 @@ export function SourceBadge({source, strength}: {source: MetadataMatch['source']
   );
 }
 
+/** The AI's explanation of a match: the structured form (shared / differs) when the
+ *  run produced it, else the single sentence; then the themes, canonical labels when
+ *  the vocabulary is at hand, raw tags otherwise. */
+export function AiExplanation({m, themeLabels, className = ''}: {
+  m: MetadataMatch;
+  themeLabels?: Record<string, string>;
+  className?: string;
+}) {
+  if (!m.ai_strength) return null;
+  const parts = m.ai_reason_parts;
+  const ids = m.theme_ids || [];
+  const chips = themeLabels && ids.length
+    ? ids.map(id => ({key: id, label: themeLabels[id] || id, canonical: true}))
+    : (m.themes || []).map(t => ({key: t, label: t, canonical: false}));
+  return (
+    <div className={`text-xs ${className}`}>
+      {parts?.shared ? (
+        <>
+          <p className="text-base-content/80"><span className="font-medium">Shared:</span> {parts.shared}</p>
+          {parts.differs && !/^(nothing material|nothing|none|n\/a)\.?$/i.test(parts.differs.trim()) && (
+            <p className="text-base-content/60 mt-0.5"><span className="font-medium">Differs:</span> {parts.differs}</p>
+          )}
+          {parts.basis === 'field' && (
+            <p className="text-warning mt-0.5">Matched on the kind of field rather than on the content.</p>
+          )}
+        </>
+      ) : m.ai_reason ? (
+        <p className="text-base-content/70"><span className="font-medium">AI:</span> {m.ai_reason}</p>
+      ) : null}
+      {(chips.length > 0 || m.outcome_kind) && (
+        <div className="flex flex-wrap gap-1 mt-1">
+          {m.outcome_kind && (
+            <span className="badge badge-xs badge-info badge-outline" title="Both elements are outcome specifications: primary, secondary, or one of each">
+              {m.outcome_kind}
+            </span>
+          )}
+          {chips.map(c => (
+            <span key={c.key} className={`badge badge-xs ${c.canonical ? 'badge-outline' : 'badge-ghost'}`}
+                  title={c.canonical ? 'Canonical theme from the vocabulary' : 'Raw tag from the pair pass (not yet assigned to the vocabulary)'}>
+              {c.label}
+            </span>
+          ))}
+        </div>
+      )}
+      {((m.useful_terms && m.useful_terms.length > 0) || (m.shared_terms && m.shared_terms.length > 0)) && (
+        <div className="mt-0.5" title="Words and phrases found in both texts before the AI ran; struck through: judged non-informative by the AI">
+          <span className="text-base-content/50">in both texts: </span>
+          {(m.useful_terms || []).map(t => <span key={'u' + t} className="mr-1.5 text-base-content/70">{t}</span>)}
+          {(m.shared_terms || []).filter(t => !(m.useful_terms || []).includes(t)).map(t => (
+            <span key={'d' + t} className="mr-1.5 text-base-content/35 line-through">{t}</span>
+          ))}
+          {m.useful_terms === undefined && <span className="text-warning text-[10px]"> (not yet judged)</span>}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** The matches of one element, as a compact list. */
-export function MatchList({matches, showField = true, aiOnly = false, emptyText = 'No matches found.'}: {
+export function MatchList({matches, showField = true, aiOnly = false, emptyText = 'No matches found.', themeLabels}: {
   matches: MetadataMatch[];
   showField?: boolean;
   aiOnly?: boolean;
   emptyText?: string;
+  themeLabels?: Record<string, string>;
 }) {
   const rows = aiOnly ? matches.filter(m => m.source === 'ai') : matches;
   if (rows.length === 0) return <p className="text-sm text-base-content/60 italic">{emptyText}</p>;
@@ -86,68 +154,9 @@ export function MatchList({matches, showField = true, aiOnly = false, emptyText 
             </span>
           </div>
           <p className="whitespace-pre-wrap">{m.text}</p>
-          {m.ai_reason && (
-            <p className="mt-1 text-xs text-base-content/70">
-              <span className="font-medium">AI:</span> {m.ai_reason}
-            </p>
-          )}
+          <AiExplanation m={m} themeLabels={themeLabels} className="mt-1" />
         </li>
       ))}
     </ul>
-  );
-}
-
-/** Collapsible panel for a cohort page: every element of that study with its
- *  matches in other studies, loaded on first open. */
-export function CohortMetadataMatchesPanel({cohortId}: {cohortId: string}) {
-  const [open, setOpen] = useState(false);
-  const [data, setData] = useState<{available: boolean; finished?: string; elements: MetadataElement[]} | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!open || data) return;
-    fetch(`${apiUrl}/api/metadata-clustering/cohort/${encodeURIComponent(cohortId)}`, {credentials: 'include'})
-      .then(r => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
-      .then(setData)
-      .catch(e => setError(e.message));
-  }, [open, data, cohortId]);
-
-  const total = data?.elements.reduce((n, e) => n + (e.matches?.length || 0), 0) ?? null;
-
-  return (
-    <div className="collapse collapse-arrow bg-base-200 rounded-lg mb-4">
-      <input type="checkbox" checked={open} onChange={e => setOpen(e.target.checked)} />
-      <div className="collapse-title font-bold">
-        Related metadata in other studies
-        {total !== null && <span className="badge badge-sm ml-2">{total}</span>}
-      </div>
-      <div className="collapse-content">
-        {error && <p className="text-error text-sm">Could not load: {error}</p>}
-        {!error && !data && open && <span className="loading loading-spinner loading-sm" />}
-        {data && !data.available && (
-          <p className="text-sm text-base-content/60 italic">
-            Metadata clustering has not been run yet. An admin can run it from the Metadata clustering page.
-          </p>
-        )}
-        {data && data.available && (
-          <>
-            <p className="text-xs text-base-content/50 mb-3">
-              Each of this study&apos;s metadata elements with the closest elements of other studies, found by text
-              similarity and by AI. Computed {data.finished ? new Date(data.finished).toLocaleString() : ''}.
-            </p>
-            {data.elements.filter(e => (e.matches?.length || 0) > 0).length === 0 && (
-              <p className="text-sm text-base-content/60 italic">No related metadata found in other studies.</p>
-            )}
-            {data.elements.filter(e => (e.matches?.length || 0) > 0).map(e => (
-              <div key={e.id} className="mb-3">
-                <h4 className="font-semibold text-sm mb-1">{e.label}</h4>
-                <p className="text-xs text-base-content/70 mb-1 italic">{e.text}</p>
-                <MatchList matches={e.matches || []} />
-              </div>
-            ))}
-          </>
-        )}
-      </div>
-    </div>
   );
 }

@@ -4,7 +4,9 @@ This provides a parallel structure to the RDF graph for faster data access.
 """
 import json
 import logging
+import glob
 import os
+from datetime import datetime
 import re
 from pathlib import Path
 from typing import Dict, List, Optional, Union, Any
@@ -321,6 +323,7 @@ def cohort_to_dict(cohort: Cohort) -> Dict[str, Any]:
         "dataset_format": cohort.dataset_format,
         "coding_system": cohort.coding_system,
         "comparator": cohort.comparator,
+        "available_data_types": cohort.available_data_types,
         "race_ethnicity": cohort.race_ethnicity,
         "enrolled_with_diabetes": cohort.enrolled_with_diabetes,
         "enrolled_with_cvd": cohort.enrolled_with_cvd,
@@ -344,6 +347,9 @@ def cohort_to_dict(cohort: Cohort) -> Dict[str, Any]:
         "physical_dictionary_exists": cohort.physical_dictionary_exists,
         "eda_version": cohort.eda_version,
         "has_longitudinal": cohort.has_longitudinal,
+        "dictionary_updated_at": cohort.dictionary_updated_at,
+        "eda_updated_at": cohort.eda_updated_at,
+        "shuffled_sample_generated_at": cohort.shuffled_sample_generated_at,
         "variables": {}
     }
     
@@ -440,9 +446,38 @@ def detect_eda_status(cohort_id: str) -> tuple[Optional[str], bool]:
     return eda_version, has_longitudinal
 
 
+def _file_date(path: Optional[str]) -> Optional[str]:
+    """ISO date of a file's last modification, None when it does not exist."""
+    try:
+        return datetime.fromtimestamp(os.path.getmtime(path)).date().isoformat() if path else None
+    except OSError:
+        return None
+
+
+def detect_file_dates(cohort_id: str) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """Dates (ISO) of the files behind a cohort, from the file system:
+    the current data dictionary, the newest EDA output JSON, the shuffled sample."""
+    from src.upload import current_datadictionary  # lazy: upload imports this module
+
+    cohort_dir = os.path.join(settings.data_folder, "cohorts", cohort_id)
+    dictionary = current_datadictionary(cohort_dir) if os.path.isdir(cohort_dir) else None
+    dcr_dir = os.path.join(settings.data_folder, f"dcr_output_{cohort_id}")
+    eda_files = glob.glob(os.path.join(dcr_dir, "eda_*.json"))
+    newest_eda = max(eda_files, key=os.path.getmtime) if eda_files else None
+    shuffled = os.path.join(dcr_dir, "shuffled_sample.csv")
+    return (
+        _file_date(dictionary),
+        _file_date(newest_eda),
+        _file_date(shuffled) if os.path.exists(shuffled) else None,
+    )
+
+
 def apply_eda_status(cohort: Cohort) -> None:
-    """Set ``eda_version`` and ``has_longitudinal`` on a Cohort from its output folder."""
+    """Set the EDA markers (``eda_version``, ``has_longitudinal``) and the file
+    dates (dictionary, EDA output, shuffled sample) on a Cohort from the file system."""
     cohort.eda_version, cohort.has_longitudinal = detect_eda_status(cohort.cohort_id)
+    (cohort.dictionary_updated_at, cohort.eda_updated_at,
+     cohort.shuffled_sample_generated_at) = detect_file_dates(cohort.cohort_id)
 
 
 def refresh_cohort_eda_status(cohort_id: str) -> bool:
@@ -465,7 +500,9 @@ def refresh_cohort_eda_status(cohort_id: str) -> bool:
     logging.info(
         f"Refreshed EDA markers for cohort '{cohort_id}': "
         f"eda_version={_cohorts_cache[cohort_id].eda_version}, "
-        f"has_longitudinal={_cohorts_cache[cohort_id].has_longitudinal}"
+        f"has_longitudinal={_cohorts_cache[cohort_id].has_longitudinal}, "
+        f"eda_updated_at={_cohorts_cache[cohort_id].eda_updated_at}, "
+        f"shuffled_sample_generated_at={_cohorts_cache[cohort_id].shuffled_sample_generated_at}"
     )
     return True
 
@@ -503,342 +540,6 @@ def remove_cohort_from_cache(cohort_id: str) -> None:
     # Save the updated cache to disk
     save_cache_to_disk()
 
-
-def create_cohort_from_metadata_graph(cohort_id: str, cohort_uri: URIRef, g: Dataset) -> Optional[Cohort]:
-    """
-    Create a basic Cohort object from the metadata graph (without variables).
-    This is used to add cohort metadata from the spreadsheet to the cache.
-    
-    Args:
-        cohort_id: The ID of the cohort
-        cohort_uri: The URI of the cohort in the RDF graph
-        g: The RDF graph containing the cohort metadata
-        
-    Returns:
-        A Cohort object if successful, None otherwise
-    """
-    try:
-        # Create a basic Cohort object with the ID
-        cohort = Cohort(cohort_id=cohort_id)
-        
-        # Extract cohort metadata from the graph
-        cohorts_graph = URIRef("https://w3id.org/icare4cvd/graph/metadata")
-        
-        # Helper function to get a literal value from the graph
-        def get_literal_value(predicate: URIRef) -> Optional[str]:
-            for _, _, o, _ in g.quads((cohort_uri, predicate, None, None)):
-                return str(o)
-            return None
-        
-        # Helper function to get multiple literal values from the graph
-        def get_literal_values(predicate: URIRef) -> List[str]:
-            values = []
-            for _, _, o, _ in g.quads((cohort_uri, predicate, None, None)):
-                values.append(str(o))
-            return values
-        
-        # Extract basic cohort metadata
-        from src.utils import ICARE, DC, OntologyNamespaces
-        CMEO = OntologyNamespaces.CMEO.value
-        
-        # Institution - try CMEO first, then ICARE
-        cohort.institution = get_literal_value(CMEO.institution) or get_literal_value(ICARE.institution) or ""
-        
-        # Study type / study design. Note the historical predicate naming is
-        # the reverse of the spreadsheet columns:
-        #   - CMEO.studyType in the graph holds the Excel "Study Design" value
-        #   - CMEO.cohortType in the graph holds the Excel "Study Type" value
-        # (see upload.cohorts_metadata_file_to_graph). We preserve that graph
-        # layout but surface the values under the correctly-named Cohort
-        # fields here.
-        cohort.study_design = get_literal_value(CMEO.studyType) or get_literal_value(ICARE.studyType)
-        cohort_type_values = get_literal_values(CMEO.cohortType) or get_literal_values(ICARE.cohortType)
-        if cohort_type_values:
-            cohort.study_type = cohort_type_values[0]  # Take the first one if multiple
-            
-        # Study details - try CMEO first, then ICARE
-        cohort.study_participants = get_literal_value(CMEO.studyParticipants) or get_literal_value(ICARE.studyParticipants)
-        cohort.study_duration = get_literal_value(CMEO.studyDuration) or get_literal_value(ICARE.studyDuration)
-        cohort.study_ongoing = get_literal_value(CMEO.studyOngoing) or get_literal_value(ICARE.studyOngoing)
-        cohort.study_population = get_literal_value(CMEO.studyPopulation) or get_literal_value(ICARE.studyPopulation)
-        cohort.study_objective = get_literal_value(CMEO.studyObjective) or get_literal_value(ICARE.studyObjective)
-        cohort.primary_outcome_spec = get_literal_value(CMEO.primaryOutcomeSpec) or get_literal_value(ICARE.primaryOutcomeSpec)
-        cohort.secondary_outcome_spec = get_literal_value(CMEO.secondaryOutcomeSpec) or get_literal_value(ICARE.secondaryOutcomeSpec)
-        cohort.morbidity = get_literal_value(CMEO.morbidity) or get_literal_value(ICARE.morbidity)
-        
-        # Study dates - try CMEO first, then ICARE
-        cohort.study_start = get_literal_value(CMEO.studyStart) or get_literal_value(ICARE.studyStart)
-        cohort.study_end = get_literal_value(CMEO.studyEnd) or get_literal_value(ICARE.studyEnd)
-        
-        # Sex distribution - parse from mixed sex field
-        cohort.male_percentage = None
-        cohort.female_percentage = None
-        mixed_sex = get_literal_value(CMEO.mixedSex) or get_literal_value(ICARE.mixedSex)
-        if mixed_sex:
-            # Parse percentages - handles multiple formats
-            parts = mixed_sex.split(";") if ";" in mixed_sex else mixed_sex.split("and") if "and" in mixed_sex else [mixed_sex]
-            
-            for part in parts:
-                part = part.strip().lower().replace(",", ".")
-                # Extract number (including decimals)
-                value = _extract_number(part)
-                if value is not None:
-                    # Convert decimal format (0.49) to percentage (49%)
-                    if value < 1.0 and value > 0:
-                        value = value * 100
-                    # Round to nearest integer
-                    value = round(value)
-                    
-                    if "male" in part and "female" not in part:
-                        cohort.male_percentage = value
-                    elif "female" in part:
-                        cohort.female_percentage = value
-        
-        # Age distribution - parse from age distribution field
-        cohort.age_distribution = {}
-        age_dist_value = get_literal_value(CMEO.ageDistribution) or get_literal_value(ICARE.ageDistribution)
-        if age_dist_value:
-            # Parse age distribution: "18-39: 25%; 40-64: 50%; 65+: 25%"
-            parts = age_dist_value.split(";")
-            for part in parts:
-                result = _parse_age_distribution_part(part)
-                if result:
-                    age_range, percentage = result
-                    cohort.age_distribution[age_range] = percentage
-        
-        # Contact information - try CMEO first, then ICARE
-        cohort.administrator = get_literal_value(CMEO.administrator) or get_literal_value(ICARE.administrator)
-        admin_email = get_literal_value(CMEO.administratorEmail) or get_literal_value(ICARE.administratorEmail)
-        cohort.administrator_email = admin_email.lower() if admin_email else None
-        cohort.study_contact_person = get_literal_value(DC.creator)
-        
-        # Get all emails (normalize to lowercase)
-        # Try CMEO.email first (new data model), then ICARE.email (old data model)
-        emails = get_literal_values(CMEO.email) or get_literal_values(ICARE.email)
-        if emails:
-            cohort.cohort_email = [email.lower() for email in emails if email]
-            cohort.study_contact_person_email = cohort.cohort_email[0] if cohort.cohort_email else None
-        else:
-            # Fallback: build cohort_email from administrator_email
-            data_owner_emails = []
-            if cohort.administrator_email:
-                data_owner_emails.append(cohort.administrator_email.lower())
-            cohort.cohort_email = data_owner_emails
-            cohort.study_contact_person_email = data_owner_emails[0] if data_owner_emails else None
-        # The graph only knows the legacy roles: PI = administrator, data
-        # provider = study contact person.
-        cohort.pi, cohort.pi_email = cohort.administrator, cohort.administrator_email
-        cohort.data_provider, cohort.data_provider_email = cohort.study_contact_person, cohort.study_contact_person_email
-        
-        # References - try CMEO first, then ICARE
-        cohort.references = get_literal_values(CMEO.references) or get_literal_values(ICARE.references)
-        
-        # Additional metadata - try CMEO first, then ICARE
-        cohort.population_location = get_literal_value(CMEO.populationLocation) or get_literal_value(ICARE.populationLocation)
-        cohort.language = get_literal_value(CMEO.language) or get_literal_value(ICARE.language)
-        cohort.data_collection_frequency = get_literal_value(CMEO.dataCollectionFrequency) or get_literal_value(ICARE.dataCollectionFrequency)
-        cohort.interventions = get_literal_value(CMEO.interventions) or get_literal_value(ICARE.interventions)
-        
-        # Inclusion criteria - try CMEO first, then ICARE
-        cohort.sex_inclusion = get_literal_value(CMEO.sexInclusion) or get_literal_value(ICARE.sexInclusion)
-        cohort.health_status_inclusion = get_literal_value(CMEO.healthStatusInclusion) or get_literal_value(ICARE.healthStatusInclusion)
-        cohort.clinically_relevant_exposure_inclusion = get_literal_value(CMEO.clinicallyRelevantExposureInclusion) or get_literal_value(ICARE.clinicallyRelevantExposureInclusion)
-        cohort.age_group_inclusion = get_literal_value(CMEO.ageGroupInclusion) or get_literal_value(ICARE.ageGroupInclusion)
-        cohort.bmi_range_inclusion = get_literal_value(CMEO.bmiRangeInclusion) or get_literal_value(ICARE.bmiRangeInclusion)
-        cohort.ethnicity_inclusion = get_literal_value(CMEO.ethnicityInclusion) or get_literal_value(ICARE.ethnicityInclusion)
-        cohort.family_status_inclusion = get_literal_value(CMEO.familyStatusInclusion) or get_literal_value(ICARE.familyStatusInclusion)
-        cohort.hospital_patient_inclusion = get_literal_value(CMEO.hospitalPatientInclusion) or get_literal_value(ICARE.hospitalPatientInclusion)
-        cohort.use_of_medication_inclusion = get_literal_value(CMEO.useOfMedicationInclusion) or get_literal_value(ICARE.useOfMedicationInclusion)
-        
-        # Exclusion criteria - try CMEO first, then ICARE
-        cohort.health_status_exclusion = get_literal_value(CMEO.healthStatusExclusion) or get_literal_value(ICARE.healthStatusExclusion)
-        cohort.bmi_range_exclusion = get_literal_value(CMEO.bmiRangeExclusion) or get_literal_value(ICARE.bmiRangeExclusion)
-        cohort.limited_life_expectancy_exclusion = get_literal_value(CMEO.limitedLifeExpectancyExclusion) or get_literal_value(ICARE.limitedLifeExpectancyExclusion)
-        cohort.need_for_surgery_exclusion = get_literal_value(CMEO.needForSurgeryExclusion) or get_literal_value(ICARE.needForSurgeryExclusion)
-        cohort.surgical_procedure_history_exclusion = get_literal_value(CMEO.surgicalProcedureHistoryExclusion) or get_literal_value(ICARE.surgicalProcedureHistoryExclusion)
-        cohort.clinically_relevant_exposure_exclusion = get_literal_value(CMEO.clinicallyRelevantExposureExclusion) or get_literal_value(ICARE.clinicallyRelevantExposureExclusion)
-        
-        # Set folder path and check if physical dictionary exists
-        cohort_folder_path = os.path.join(settings.data_folder, "cohorts", cohort_id)
-        cohort.physical_dictionary_exists = os.path.exists(cohort_folder_path) and any(
-            f.endswith("_datadictionary.csv") for f in os.listdir(cohort_folder_path)
-        ) if os.path.exists(cohort_folder_path) else False
-        
-        # Initialize empty variables dictionary
-        cohort.variables = {}
-        
-        # Add cohort to cache
-        add_cohort_to_cache(cohort)
-        
-        return cohort
-    except Exception as e:
-        logging.error(f"Error creating cohort from metadata graph: {e}")
-        return None
-
-
-def create_cohort_from_dict_file(cohort_id: str, cohort_uri: URIRef, g: Dataset) -> Optional[Cohort]:
-    """
-    Create or update a Cohort object with variables from the data dictionary and graph data.
-    This preserves existing cohort metadata if the cohort is already in the cache.
-    
-    Args:
-        cohort_id: The ID of the cohort
-        cohort_uri: The URI of the cohort in the RDF graph
-        g: The RDF graph containing the cohort data
-        
-    Returns:
-        A Cohort object if successful, None otherwise
-    """
-    try:
-        global _cohorts_cache
-        
-        # Check if cohort already exists in cache (with metadata)
-        if cohort_id in _cohorts_cache:
-            # Use existing cohort to preserve metadata
-            cohort = _cohorts_cache[cohort_id]
-            logging.info(f"Updating existing cohort {cohort_id} in cache with variables from dictionary")
-        else:
-            # Create a new basic Cohort object with the ID
-            cohort = Cohort(cohort_id=cohort_id)
-            logging.info(f"Creating new cohort {cohort_id} in cache from dictionary file")
-        
-        # Set the folder path
-        cohort_folder_path = os.path.join(settings.data_folder, "cohorts", cohort_id)
-        
-        # Check if the physical dictionary exists
-        cohort.physical_dictionary_exists = os.path.exists(cohort_folder_path) and any(
-            f.endswith("_datadictionary.csv") for f in os.listdir(cohort_folder_path)
-        ) if os.path.exists(cohort_folder_path) else False
-        
-        # Extract variables from the graph
-        variables = {}
-        
-        # Define URIs for both CMEO and ICARE namespaces
-        from src.utils import OntologyNamespaces
-        CMEO_NS = "https://w3id.org/CMEO/"
-        ICARE_NS = "https://w3id.org/icare4cvd/"
-        DC_NS = "http://purl.org/dc/elements/1.1/"
-        RDFS_NS = "http://www.w3.org/2000/01/rdf-schema#"
-        RDF_NS = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
-        OBI_NS = "http://purl.obolibrary.org/obo/obi.owl/"
-        
-        # Find all variables for this cohort - try CMEO data_element first, then ICARE hasVariable
-        # CMEO model: variables are cmeo:data_element in the same graph, not linked via hasVariable
-        # We need to find all data_element types in the cohort's graph
-        cohort_graph_uri = URIRef(CMEO_NS + f"graph/{cohort_id}")
-        
-        # Try to find variables by type (CMEO model)
-        found_vars = set()
-        for s, p, o, graph in g.quads((None, URIRef(RDF_NS + "type"), URIRef(CMEO_NS + "data_element"), None)):
-            var_uri = s
-            if var_uri in found_vars:
-                continue
-            found_vars.add(var_uri)
-            
-            var_name = None
-            var_label = None
-            var_type = None
-            
-            # Get variable properties
-            for vs, vp, vo, _ in g.quads((var_uri, None, None, None)):
-                if vp == URIRef(DC_NS + "identifier"):
-                    var_name = str(vo)
-                elif vp == URIRef(RDFS_NS + "label"):
-                    var_label = str(vo)
-                elif vp == URIRef(CMEO_NS + "varType"):
-                    var_type = str(vo)
-            
-            if var_name:
-                var_label = var_label or var_name
-                var_type = var_type or "unknown"
-                
-                # Create a variable with required fields
-                variable = CohortVariable(
-                    var_name=var_name,
-                    var_label=var_label,
-                    var_type=var_type,
-                    count=0  # Default count, will be updated if available
-                )
-                
-                # Add variable to the cohort
-                variables[var_name] = variable
-                
-                # Get categories for this variable (CMEO model uses OBI categorical_value_specification)
-                for cs, cp, co, _ in g.quads((None, URIRef(OBI_NS + "specifies_value_of"), var_uri, None)):
-                    cat_uri = cs
-                    cat_value = None
-                    cat_label = None
-                    
-                    # Get category properties
-                    for cats, catp, cato, _ in g.quads((cat_uri, None, None, None)):
-                        if catp == URIRef(CMEO_NS + "has_value"):
-                            cat_value = str(cato)
-                        elif catp == URIRef(RDFS_NS + "label"):
-                            cat_label = str(cato)
-                    
-                    if cat_value:
-                        cat_label = cat_label or cat_value
-                        # Create a category
-                        category = VariableCategory(value=cat_value, label=cat_label)
-                        variable.categories.append(category)
-        
-        # Fallback: try old ICARE model if no CMEO variables found
-        if not variables:
-            for s, p, o, _ in g.quads((cohort_uri, URIRef(ICARE_NS + "hasVariable"), None, None)):
-                var_uri = o
-                var_name = None
-                var_label = None
-                var_type = None
-                
-                # Get variable properties
-                for vs, vp, vo, _ in g.quads((var_uri, None, None, None)):
-                    if vp == URIRef(DC_NS + "identifier"):
-                        var_name = str(vo)
-                    elif vp == URIRef(RDFS_NS + "label"):
-                        var_label = str(vo)
-                    elif vp == URIRef(ICARE_NS + "varType"):
-                        var_type = str(vo)
-                
-                if var_name and var_label and var_type:
-                    # Create a variable with required fields
-                    variable = CohortVariable(
-                        var_name=var_name,
-                        var_label=var_label,
-                        var_type=var_type,
-                        count=0  # Default count, will be updated if available
-                    )
-                    
-                    # Add variable to the cohort
-                    variables[var_name] = variable
-                    
-                    # Get categories for this variable (ICARE model)
-                    for cs, cp, co, _ in g.quads((var_uri, URIRef(ICARE_NS + "categories"), None, None)):
-                        cat_uri = co
-                        cat_value = None
-                        cat_label = None
-                        
-                        # Get category properties
-                        for cats, catp, cato, _ in g.quads((cat_uri, None, None, None)):
-                            if catp == URIRef(RDF_NS + "value"):
-                                cat_value = str(cato)
-                            elif catp == URIRef(RDFS_NS + "label"):
-                                cat_label = str(cato)
-                        
-                        if cat_value and cat_label:
-                            # Create a category
-                            category = VariableCategory(value=cat_value, label=cat_label)
-                            variable.categories.append(category)
-        
-        # Update the cohort's variables (preserve existing metadata)
-        cohort.variables = variables
-        
-        # Add the cohort to the cache
-        add_cohort_to_cache(cohort)
-        
-        return cohort
-    except Exception as e:
-        logging.error(f"Error creating cohort from dictionary file: {e}")
-        return None
 
 def initialize_cache_from_triplestore(admin_email: str | None = None, force_refresh: bool = False) -> None:
     """Initialize the cache from the triplestore.
@@ -938,16 +639,21 @@ def initialize_cache_from_triplestore(admin_email: str | None = None, force_refr
         # This is needed because the main SPARQL query uses a complex OBI structure
         # but upload.py stores emails directly on the study entity
         try:
+            # email, administratorEmail and administrator are KG-local terms: they
+            # have no class in cmeo.owl, so in CohortVarLinker's vocabulary (term_iri)
+            # they stay under the KG base https://w3id.org/CMEO/, which is also where
+            # upload.cohorts_metadata_file_to_graph writes them. The OBO prefix
+            # http://purl.obolibrary.org/obo/CMEO_ is only for ontology classes.
             email_query = """
-            PREFIX cmeo: <https://w3id.org/CMEO/>
+            PREFIX cmeokg: <https://w3id.org/CMEO/>
             PREFIX dc: <http://purl.org/dc/elements/1.1/>
             SELECT ?cohortId ?email ?administratorEmail ?administrator ?studyContactPerson
             WHERE {
                 GRAPH <https://w3id.org/CMEO/graph/studies_metadata> {
                     ?study dc:identifier ?cohortId .
-                    OPTIONAL { ?study cmeo:email ?email . }
-                    OPTIONAL { ?study cmeo:administratorEmail ?administratorEmail . }
-                    OPTIONAL { ?study cmeo:administrator ?administrator . }
+                    OPTIONAL { ?study cmeokg:email ?email . }
+                    OPTIONAL { ?study cmeokg:administratorEmail ?administratorEmail . }
+                    OPTIONAL { ?study cmeokg:administrator ?administrator . }
                     OPTIONAL { ?study dc:creator ?studyContactPerson . }
                 }
             }
@@ -1145,6 +851,23 @@ def get_cached_cohort_ids() -> List[str]:
     such as linking cohort mentions in the front-page announcements."""
     _ensure_cache_loaded()
     return list(_cohorts_cache.keys())
+
+
+def cohorts_user_can_edit(user_email: str) -> set:
+    """Ids of the cohorts a user may edit (an admin: all; else data owner,
+    administrator or contact person), by the same rule as
+    get_cohorts_from_cache, without copying the cohorts."""
+    _ensure_cache_loaded()
+    email = (user_email or "").lower()
+    if email in settings.admins_list:
+        return set(_cohorts_cache.keys())
+    out = set()
+    for cohort_id, cohort in _cohorts_cache.items():
+        if (email in cohort.cohort_email
+                or (cohort.administrator_email and email == cohort.administrator_email.lower())
+                or (cohort.study_contact_person_email and email == cohort.study_contact_person_email.lower())):
+            out.add(cohort_id)
+    return out
 
 
 _LEADING_COUNT = re.compile(r"^\s*(\d{1,3}(?:[.,\s]\d{3})+(?!\d)|\d+)")
@@ -1477,14 +1200,20 @@ def initialize_cache_from_excel(excel_filepath: str, user_email: str | None = No
         # Read the Excel file
         df = pd.read_excel(excel_filepath, sheet_name="Descriptions")
         df = df.fillna("")
-        df.columns = df.columns.str.lower()
+        # Headers: trimmed, inner whitespace collapsed, lower-cased, so "PI Email Address " or a
+        # wrapped "Data provider\nemail address" still match the expected names.
+        df.columns = [" ".join(str(c).split()).lower() for c in df.columns]
         
         # Clear existing cache
         clear_cache()
         
         # Process each row to create cohort objects
         for _i, row in df.iterrows():
-            cohort_id = str(row["study name"]).strip()
+            # Same reading of the name as the upload (src/upload._sheet_study_name):
+            # invisible copy-paste leftovers do not make a name.
+            cohort_id = re.sub("[\u200b\u200c\u200d\u2060\ufeff]", "", str(row["study name"])).strip()
+            if not cohort_id or cohort_id.lower() == "nan":
+                continue  # a row without a study name is not a study
             logging.info(f"Processing cohort: {cohort_id}")
             
             # Create a basic Cohort object.
@@ -1596,6 +1325,8 @@ def initialize_cache_from_excel(excel_filepath: str, user_email: str | None = No
             cohort.dataset_format = str(row.get("dataset format", "")).strip() if pd.notna(row.get("dataset format")) else None
             cohort.coding_system = str(row.get("coding system", "")).strip() if pd.notna(row.get("coding system")) else None
             cohort.comparator = str(row.get("comparator", "")).strip() if pd.notna(row.get("comparator")) else None
+            # Oct-2025 column ("data access" and "data available in dec" are not kept)
+            cohort.available_data_types = str(row.get("available data types", "")).strip() if pd.notna(row.get("available data types")) else None
             cohort.race_ethnicity = str(row.get("race/ethnicity", "")).strip() if pd.notna(row.get("race/ethnicity")) else None
             cohort.enrolled_with_diabetes = str(row.get("enrolled with diabetes", "")).strip() if pd.notna(row.get("enrolled with diabetes")) else None
             cohort.enrolled_with_cvd = str(row.get("enrolled with cvd (%)", "")).strip() if pd.notna(row.get("enrolled with cvd (%)")) else None

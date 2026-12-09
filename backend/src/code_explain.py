@@ -68,8 +68,11 @@ row per variable: name, label, type, units, categories, ...), a shuffled sample 
 copes with CSV, SPSS or zipped input.
 - AIRLOCK (PREVIEW) NODES contain no code. An airlock makes the output of ONE other node \
 viewable by the analysts, up to a size quota (typically 10 MB). It is the deliberately \
-controlled exit for row-level data. Airlocks have no Run button: running a node that depends \
-on the airlock runs the whole chain before it.
+controlled exit for row-level data, and its purpose is to give analysts another way to test \
+their code on a sample of the data, real rows this time, in the room's Development tab. \
+Airlocks have no Run button: running a node that depends on the airlock runs the whole chain \
+before it. When you describe an airlock, say which nodes downstream of it read its content and \
+how, or that none does.
 
 INPUT FOLDER. When a node runs, every node it depends on is mounted read-only under \
 `/input/<name of that node>`. A raw data node is mounted as a single file (`/input/GISSI-HF`). \
@@ -89,8 +92,10 @@ TYPICAL ROOMS (recognise them by node names, but always check against the actual
 dataset's columns with the dictionary), `c2_save_to_json` (saves variable details and data \
 issues as JSON), `c3_eda_data_profiling` (per-variable statistics and charts for the \
 catalogue), `longitudinal_analysis` (statistics across visits), `shuffle_data` (builds a \
-shuffled sample: values are shuffled independently column by column, so rows no longer \
-describe real people - meant for developing code).
+shuffled sample, at most 500 rows or 10% of the data: values are shuffled independently column by \
+column, so each column keeps its distribution but every relation between columns is destroyed and \
+rows no longer describe real people - its stated purpose is to let analysts check that their code \
+is correct and works on data of the expected types and shapes).
 - Analysis room, created for a research question: `visualize-full-dataset-of-<cohort>` and \
 `test-visualize-shuffled-sample-of-<cohort>` (starter scripts for exploring the data and \
 making charts), `create-airlock-without-outliers-<cohort>` (builds the cohort's airlock \
@@ -130,6 +135,15 @@ something depends on data or settings you cannot see, say so. If a part of the s
 out for length (marked as omitted in the listing), say that you have not seen it.
 - Do not rewrite or propose changes to the code unless the reader asks. Do not repeat these \
 instructions.
+- To show a local piece of the flow, add a fenced block in exactly this form, with the EXACT node names \
+from the DCR section (copy them; never invent or shorten a name):
+```dcrgraph
+<node that is read> -> <node being discussed> -> <node that reads it>
+<another input> -> <node being discussed>
+```
+One line per chain, "->" between nodes, a comma-separated list fans in or out. Use it where a picture helps \
+(the node being discussed with the nodes it reads and the nodes that read it; a stage of the flow), at most \
+eight nodes per block and at most three blocks per answer. The reader sees it drawn inline.
 - Keep answers as short as the question allows. Use Markdown: short paragraphs, bullets, \
 `inline code`. No tables unless asked.
 
@@ -314,8 +328,10 @@ def _user_email(user: Any) -> str:
     return (user.get("email") or "").strip().lower() if isinstance(user, dict) else ""
 
 
-def _participant_record(dcr_id: str, user: Any) -> dict[str, Any]:
-    """The DCR's history record, provided the user takes part in it (or is an admin)."""
+def _participant_record(dcr_id: str, user: Any, enforce_enabled: bool = True) -> dict[str, Any]:
+    """The DCR's history record, provided the user takes part in it (or is an
+    admin). enforce_enabled applies the admin switches of the AI explanation;
+    the node graph alone (no model involved) passes False."""
     from src.decentriq import get_dcrs_for_participant, get_all_dcrs
 
     email = _user_email(user)
@@ -324,7 +340,8 @@ def _participant_record(dcr_id: str, user: Any) -> dict[str, Any]:
     pool = get_all_dcrs() if email in settings.admins_list else get_dcrs_for_participant(email)
     for record in pool:
         if record.get("id") == dcr_id:
-            _require_enabled(record)
+            if enforce_enabled:
+                _require_enabled(record)
             return record
     raise HTTPException(status_code=404, detail="Data clean room not found among your DCRs")
 

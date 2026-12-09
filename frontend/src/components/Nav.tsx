@@ -3,7 +3,7 @@
 import React, {useState, useEffect, useMemo, useCallback, useRef} from 'react';
 import Link from 'next/link';
 import {useRouter} from 'next/router';
-import {LogIn, LogOut, Compass, Upload, HardDrive, Map, Box, FileText, Settings} from 'react-feather';
+import {LogIn, LogOut, Compass, Upload, HardDrive, Map, Box, FileText, Settings, Grid, Share2} from 'react-feather';
 import NocodeWizard from '@/components/nocode/NocodeWizard';
 import {useCohorts} from '@/components/CohortsContext';
 import {DarkThemeIcon, LightThemeIcon, SparklesIcon} from '@/components/Icons';
@@ -52,17 +52,57 @@ export function Nav() {
   const [selectedMappingFiles, setSelectedMappingFiles] = useState<Record<string, boolean>>({});
   const [loadingMappingFiles, setLoadingMappingFiles] = useState(false);
   // Wizard question: should the DCR include the merge/pool compute nodes?
-  // Default yes. Only asked when 2+ cohorts are selected; with fewer than 2
+  // Default no. Only asked when 2+ cohorts are selected; with fewer than 2
   // cohorts the question is hidden and treated as "no" (nothing to pool).
-  const [includeMergeChain, setIncludeMergeChain] = useState(true);
+  const [includeMergeChain, setIncludeMergeChain] = useState(false);
+  // Cohorts the user UNTICKED in the checkbox list under the "yes" answer: by
+  // default every cohort of the DCR feeds the merge, and a cohort added later
+  // is included too. Sent to the backend as merge_cohorts (the ticked ones).
+  const [mergeExcludedCohorts, setMergeExcludedCohorts] = useState<string[]>([]);
   // Whether the merge/pool node should combine the shuffled samples (true) instead
   // of the full cohort data (false, default).
   const [mergeUseShuffled, setMergeUseShuffled] = useState(false);
+  // True once the user clicked one of the two data-source buttons: until then
+  // the source follows the default rule below (shuffled samples when a merged
+  // cohort has no data owner among the participants, full data otherwise).
+  const [mergeSourceChosenByUser, setMergeSourceChosenByUser] = useState(false);
+  // The set of owner-less cohorts the user acknowledged with "I understand";
+  // the warning comes back if the set changes.
+  const [ownerWarningDismissedFor, setOwnerWarningDismissedFor] = useState('');
+  // Wizard question: add the "load-R-packages" R compute node? Default no. It
+  // installs a fixed list of R packages from CRAN at run time (the node's only
+  // internet access) and runs basic statistics and plots on the pooled data,
+  // or on each cohort's data when the DCR has no merge/pool nodes.
+  const [includeRPackagesNode, setIncludeRPackagesNode] = useState(false);
+  // Diagnostic: give the R node a liberal proxy (any domain) instead of the
+  // allow-list, so the result's accessed_domains.txt lists every host the
+  // package installs contact. Default off.
+  const [rPackagesProxyLiberal, setRPackagesProxyLiberal] = useState(false);
   const mergeChainAvailable = Object.keys(dataCleanRoom?.cohorts || {}).length >= 2;
   const mergeChainOn = mergeChainAvailable && includeMergeChain;
+  // The cohorts that feed the merge node, in the DCR's order.
+  const mergeCohorts = Object.keys(dataCleanRoom?.cohorts || {}).filter(c => !mergeExcludedCohorts.includes(c));
+  const toggleMergeCohort = (cohortId: string, included: boolean) => {
+    setMergeExcludedCohorts(prev => included ? prev.filter(c => c !== cohortId) : (prev.includes(cohortId) ? prev : [...prev, cohortId]));
+  };
+  // The effective per-cohort choice for EVERY selected cohort, defaults included:
+  // the Data Samples step shows "shuffled sample" for a cohort that has one and
+  // "airlock" for one that does not, but the maps only hold cohorts the user
+  // clicked. Everything sent to the backend, and the review step, must use
+  // these, or an untouched cohort without a shuffled sample gets no airlock.
+  const effectiveSampleSettings = (): {airlock: Record<string, boolean>; shuffled: Record<string, boolean>} => {
+    const airlock: Record<string, boolean> = {};
+    const shuffled: Record<string, boolean> = {};
+    Object.keys(dataCleanRoom?.cohorts || {}).forEach(cohortId => {
+      const hasShuffledSample = cohortsWithShuffledSamples.includes(cohortId);
+      airlock[cohortId] = airlockSettings[cohortId] ?? !hasShuffledSample;
+      shuffled[cohortId] = shuffledSampleSettings[cohortId] ?? hasShuffledSample;
+    });
+    return {airlock, shuffled};
+  };
   // True when at least one selected cohort still has its shuffled sample enabled
   // (Data Samples step). Pooling shuffled samples is impossible without any.
-  const anyShuffledEnabled = Object.values(shuffledSampleSettings).some(v => v !== false);
+  const anyShuffledEnabled = Object.values(effectiveSampleSettings().shuffled).some(v => v !== false);
   // The merge-source toggle lives in a later step and keeps its value across wizard
   // runs; if shuffled samples get disabled for every cohort, a stale "Shuffled samples"
   // choice would make the backend pool nothing. Fall back to full cohort data.
@@ -264,8 +304,11 @@ export function Nav() {
     setCohortsWithoutShuffledSamples([]);
     setAvailableMappingFiles([]);
     setSelectedMappingFiles({});
-    setIncludeMergeChain(true);
+    setIncludeMergeChain(false);
+    setMergeExcludedCohorts([]);
     setMergeUseShuffled(false);
+    setMergeSourceChosenByUser(false);
+    setOwnerWarningDismissedFor('');
     setPublishedDCR(null);
     setDcrCreated(false);
     setConfigDownloaded(false);
@@ -384,9 +427,11 @@ export function Nav() {
         },
         body: JSON.stringify({
           ...dataCleanRoom,
-          include_shuffled_samples: shuffledSampleSettings,
+          include_shuffled_samples: effectiveSampleSettings().shuffled,
           dcr_name: dcrName || defaultDcrName,
-          session_id: sessionIdRef.current
+          session_id: sessionIdRef.current,
+          include_merge_chain: mergeChainOn,
+          merge_cohorts: mergeChainOn ? mergeCohorts : []
         })
       });
       
@@ -466,11 +511,12 @@ export function Nav() {
         },
         body: JSON.stringify({
           ...dataCleanRoom,
-          include_shuffled_samples: shuffledSampleSettings,
+          include_shuffled_samples: effectiveSampleSettings().shuffled,
           additional_analysts: additionalAnalysts,
           excluded_data_owners: excludedDataOwners,
+          // Every selected cohort, defaults included: 20% airlock or none.
           airlock_settings: Object.fromEntries(
-            Object.entries(airlockSettings).map(([cohortId, isEnabled]) => [
+            Object.entries(effectiveSampleSettings().airlock).map(([cohortId, isEnabled]) => [
               cohortId,
               isEnabled ? 20 : 0
             ])
@@ -479,12 +525,15 @@ export function Nav() {
           research_question: researchQuestion,
           session_id: sessionIdRef.current,
           include_merge_chain: mergeChainOn,
+          merge_cohorts: mergeChainOn ? mergeCohorts : [],
           selected_mapping_files: mergeChainOn
             ? availableMappingFiles
                 .filter(m => selectedMappingFiles[m.filename] !== false)
                 .map(m => ({ filename: m.filename, display_name: m.display_name, cohorts: m.cohorts }))
             : [],
-          merge_use_shuffled: mergeChainOn ? mergeUseShuffled : false
+          merge_use_shuffled: mergeChainOn ? mergeUseShuffled : false,
+          include_r_packages_node: includeRPackagesNode,
+          r_packages_proxy_liberal: includeRPackagesNode && isAdmin && rPackagesProxyLiberal
         })
       });
       
@@ -615,8 +664,11 @@ export function Nav() {
     setManuallyIncludedOwners([]);
     setAvailableMappingFiles([]);
     setSelectedMappingFiles({});
-    setIncludeMergeChain(true);
+    setIncludeMergeChain(false);
+    setMergeExcludedCohorts([]);
     setMergeUseShuffled(false);
+    setMergeSourceChosenByUser(false);
+    setOwnerWarningDismissedFor('');
     setWizardStep(0);
   };
 
@@ -804,6 +856,34 @@ export function Nav() {
     () => dataOwners.map(o => o.email.toLowerCase()).filter(e => !manuallyIncludedOwners.map(m => m.toLowerCase()).includes(e)),
     [dataOwners, manuallyIncludedOwners]
   );
+  // Cohorts selected for the merge none of whose data owners is a participant
+  // of this DCR (Manage Participants step; the creator always is one). Their
+  // full data will never be provisioned, so a merge of the full cohort data
+  // cannot include them. Empty until the participants preview has loaded.
+  // Owners are matched by the base name of their data nodes (the node id is
+  // the cohort id with spaces as hyphens).
+  const mergeCohortsWithoutOwner: string[] = (() => {
+    if (!participantsPreview) return [];
+    const included = new Set([...manuallyIncludedOwners, userEmail || ''].map(e => e.toLowerCase()));
+    const key = (name: string) => name.replace(/\s+/g, '-').toLowerCase();
+    return mergeCohorts.filter(cohortId => {
+      const owners = Object.entries(participantsPreview)
+        .filter(([, roles]: [string, any]) => (roles?.data_owner_of || []).some((nodeId: string) =>
+          key(nodeId.replace(/_metadata_dictionary$/, '').replace(/_shuffled_sample$/, '')) === key(cohortId)))
+        .map(([email]) => email.toLowerCase());
+      return !owners.some(e => included.has(e));
+    });
+  })();
+  const mergeCohortsWithoutOwnerKey = mergeCohortsWithoutOwner.join('|');
+  // Default data source: shuffled samples while an owner-less cohort is in the
+  // merge (and shuffled samples exist), full cohort data otherwise. Follows
+  // the cohort checkboxes and the participants until the user picks a source.
+  useEffect(() => {
+    if (mergeSourceChosenByUser) return;
+    const wanted = mergeCohortsWithoutOwner.length > 0 && anyShuffledEnabled;
+    if (wanted !== mergeUseShuffled) setMergeUseShuffled(wanted);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mergeCohortsWithoutOwnerKey, anyShuffledEnabled, mergeSourceChosenByUser]);
 
   return (
     <div className="navbar bg-base-300 min-h-16 py-2 px-0">
@@ -822,6 +902,18 @@ export function Nav() {
             </Link>
           </li>
           <li>
+            {/* Concept clusters heatmap. Two short lines in a smaller font, so the
+                longer label takes no more width than its neighbours. */}
+            <Link href="/concept-clusters-heatmap" className={pathname === '/concept-clusters-heatmap' ? 'active' : ''}
+                  title="Concept coverage: which concepts each cohort records, as a heatmap">
+              <Grid size={24} />
+              <span className="flex flex-col leading-none gap-[3px] text-[11px]">
+                <span>Concept</span>
+                <span>Coverage</span>
+              </span>
+            </Link>
+          </li>
+          <li>
             <Link href="/mapping" className={pathname === '/mapping' ? 'active' : ''}>
               <Map size={24} />
               <span className="text-base">Mapping</span>
@@ -831,6 +923,12 @@ export function Nav() {
             <Link href="/dcrs" className={pathname === '/dcrs' ? 'active' : ''}>
               <Box size={24} />
               <span className="text-base">My DCRs</span>
+            </Link>
+          </li>
+          <li>
+            <Link href="/shared-results" className={pathname === '/shared-results' ? 'active' : ''}>
+              <Share2 size={24} />
+              <span className="text-base">Shared Results</span>
             </Link>
           </li>
           {aiNavEnabled && (
@@ -855,8 +953,10 @@ export function Nav() {
           <ul tabIndex={0} className="menu menu-sm dropdown-content mt-3 z-[1] p-2 shadow bg-base-100 rounded-box w-52">
             <li><Link href="/upload">Upload</Link></li>
             <li><Link href="/cohorts">Explore</Link></li>
+            <li><Link href="/concept-clusters-heatmap">Concept Coverage</Link></li>
             <li><Link href="/mapping">Mapping</Link></li>
             <li><Link href="/dcrs">My DCRs</Link></li>
+            <li><Link href="/shared-results">Shared Results</Link></li>
             {aiNavEnabled && <li><Link href="/ai">iCARE-AI</Link></li>}
             <li><Link href="/docs_store">Documents</Link></li>
           </ul>
@@ -872,17 +972,10 @@ export function Nav() {
       <div className="navbar-end">
         {/* Desktop */}
         <div className="menu menu-horizontal my-0 py-0 space-x-6 pr-6 items-center">
-          {(pathname === '/' ||
-            pathname === '/cohorts' ||
-            pathname === '/mapping' ||
-            pathname === '/dcrs' ||
-            pathname === '/concept-coverage' ||
-            pathname === '/ai' ||
-            pathname.startsWith('/ai/')) && (
-            <button id="dcr-button" onClick={openDcrWizard} className="btn bg-white border-2 border-gray-300 shadow-md hover:shadow-lg hover:bg-gray-50 transition-all duration-200 py-3 px-6" style={{ minWidth: '280px' }}>
-              Create a Data Clean Room <div className="badge badge-neutral badge-sm">{Object.keys(dataCleanRoom?.cohorts).length || 0}</div>
-            </button>
-          )}
+          {/* On every page: the basket follows the user around the explorer */}
+          <button id="dcr-button" onClick={openDcrWizard} className="btn bg-white border-2 border-gray-300 shadow-md hover:shadow-lg hover:bg-gray-50 transition-all duration-200 py-3 px-6" style={{ minWidth: '280px' }}>
+            Create a Data Clean Room <div className="badge badge-neutral badge-sm">{Object.keys(dataCleanRoom?.cohorts).length || 0}</div>
+          </button>
 
           {userEmail ? (
             <button onClick={handleLogout} className="flex items-center space-x-2 p-2 rounded-lg hover:bg-neutral-300">
@@ -1238,6 +1331,33 @@ export function Nav() {
 
                           {includeMergeChain ? (
                             <>
+                              {/* Which cohorts feed the merge node (all by default) */}
+                              <div className="mt-6 pt-4 border-t">
+                                <p className="text-sm font-semibold mb-1">Cohorts to merge</p>
+                                <p className="text-xs text-base-content/60 mb-3">
+                                  Untick a cohort to leave it out of the merge. Its data nodes stay in the DCR; only the merge node ignores it.
+                                </p>
+                                {/* One wrapping row: each cohort takes only the width of its name */}
+                                <div className="flex flex-wrap items-center gap-x-6 gap-y-1">
+                                  {Object.keys(dataCleanRoom?.cohorts || {}).map((cohortId) => (
+                                    <label key={cohortId} className="label cursor-pointer gap-2 px-0 whitespace-nowrap">
+                                      <input
+                                        type="checkbox"
+                                        checked={!mergeExcludedCohorts.includes(cohortId)}
+                                        onChange={(e) => toggleMergeCohort(cohortId, e.target.checked)}
+                                        className="checkbox checkbox-primary checkbox-sm"
+                                      />
+                                      <span className="label-text text-base">{cohortId}</span>
+                                    </label>
+                                  ))}
+                                </div>
+                                <p className={`text-xs mt-2 ${mergeCohorts.length < 2 ? 'text-warning' : 'text-base-content/60'}`}>
+                                  {mergeCohorts.length < 2
+                                    ? 'At least 2 cohorts are needed for a merge: with fewer, the DCR is created without the merge/pool nodes.'
+                                    : `The merge node will be named "merging-${mergeCohorts.length}-cohorts${mergeUseShuffled ? '-shuffled-samples' : ''}".`}
+                                </p>
+                              </div>
+
                               {/* Mapping files feeding the merge/pool step */}
                               <div className="mt-6 pt-4 border-t">
                                 <p className="text-sm font-semibold mb-1">Mapping files</p>
@@ -1276,7 +1396,7 @@ export function Nav() {
                               <div className="mt-6 pt-4 border-t">
                                 <p className="text-sm font-semibold mb-1">Merge / pool data source</p>
                                 <p className="text-xs text-base-content/60 mb-3">
-                                  Choose whether the merge-datasets (pooling) step combines the full cohort data or the shuffled samples.
+                                  Choose whether the merge (pooling) step combines the full cohort data or the shuffled samples.
                                 </p>
                                 <div className="flex gap-2">
                                   <button
@@ -1286,7 +1406,7 @@ export function Nav() {
                                         ? 'bg-primary text-primary-content'
                                         : 'bg-base-200 text-base-content/70 hover:bg-base-300'
                                     }`}
-                                    onClick={() => setMergeUseShuffled(false)}
+                                    onClick={() => { setMergeUseShuffled(false); setMergeSourceChosenByUser(true); }}
                                   >
                                     Full cohort data
                                   </button>
@@ -1299,7 +1419,7 @@ export function Nav() {
                                         ? 'bg-primary text-primary-content'
                                         : 'bg-base-200 text-base-content/70 hover:bg-base-300'
                                     } disabled:opacity-40 disabled:cursor-not-allowed`}
-                                    onClick={() => setMergeUseShuffled(true)}
+                                    onClick={() => { setMergeUseShuffled(true); setMergeSourceChosenByUser(true); }}
                                   >
                                     Shuffled samples
                                   </button>
@@ -1314,6 +1434,30 @@ export function Nav() {
                                     Make sure shuffled samples are enabled (Data Samples step) for the cohorts you want to pool; cohorts without a shuffled sample will be excluded from the merge.
                                   </p>
                                 )}
+                                {mergeUseShuffled && !mergeSourceChosenByUser && mergeCohortsWithoutOwner.length > 0 && (
+                                  <p className="text-xs text-base-content/60 mt-2">
+                                    Shuffled samples are preselected because {mergeCohortsWithoutOwner.join(', ')} {mergeCohortsWithoutOwner.length === 1 ? 'has' : 'have'} no data owner among the participants of this DCR.
+                                  </p>
+                                )}
+                                {!mergeUseShuffled && mergeCohortsWithoutOwner.length > 0 && ownerWarningDismissedFor !== mergeCohortsWithoutOwnerKey && (
+                                  <div role="alert" className="alert alert-warning mt-3 flex items-start gap-3 text-sm">
+                                    <div className="flex-1">
+                                      <p className="font-semibold">
+                                        {mergeCohortsWithoutOwner.join(', ')} cannot be merged
+                                      </p>
+                                      <p className="text-xs mt-1">
+                                        None of {mergeCohortsWithoutOwner.length === 1 ? 'its' : 'their'} data owners {mergeCohortsWithoutOwner.length === 1 ? 'is' : 'are'} among the participants of this DCR (Manage Participants step), so {mergeCohortsWithoutOwner.length === 1 ? 'its' : 'their'} full data will never be provisioned and the merge of the full cohort data will not include {mergeCohortsWithoutOwner.length === 1 ? 'it' : 'them'}. Untick {mergeCohortsWithoutOwner.length === 1 ? 'it' : 'them'} above, include a data owner, or pool the shuffled samples instead. You can still proceed.
+                                      </p>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm btn-neutral"
+                                      onClick={() => setOwnerWarningDismissedFor(mergeCohortsWithoutOwnerKey)}
+                                    >
+                                      I understand
+                                    </button>
+                                  </div>
+                                )}
                               </div>
                             </>
                           ) : (
@@ -1323,6 +1467,65 @@ export function Nav() {
                           )}
                         </>
                       )}
+
+                      {/* Optional R compute node */}
+                      <div className="mt-6 pt-4 border-t">
+                        <p className="text-sm font-semibold mb-1">Are you planning to use R for analysis scripts?</p>
+                        <p className="text-xs text-base-content/60 mb-3">
+                          If yes, a node named <code>load-R-packages</code> will be added. Its purpose is to install the R packages the image does not
+                          provide (writexl, gtsummary, labelled, MuMIn, merTools, corrr, DHARMa, forestplot, timeROC, RMediation, forestploter,
+                          showtext, sysfonts, LTRCtrees, LTRCforests, ksamplesLTRC, miceRanger, Amelia, grf, caret, isotone, CBPS, WeightIt),
+                          prebuilt binaries first and CRAN sources as fallback (a package whose current version needs a newer R or newer
+                          image packages than the image has is taken from Posit&apos;s snapshot of the image&apos;s date instead), and to run
+                          one small exercise with each of them on every cohort&apos;s
+                          data (the shuffled sample while the full data is not uploaded), reporting per package whether it installed, loaded and
+                          ran. The node is allowed outbound internet access to the R package repositories only (CRAN, Posit Package Manager and
+                          its download host); every domain it reaches is recorded by Decentriq in the node&apos;s result. Installing
+                          the packages makes its first run slow.
+                        </p>
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
+                              includeRPackagesNode
+                                ? 'bg-primary text-primary-content'
+                                : 'bg-base-200 text-base-content/70 hover:bg-base-300'
+                            }`}
+                            onClick={() => setIncludeRPackagesNode(true)}
+                          >
+                            Yes
+                          </button>
+                          <button
+                            type="button"
+                            className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
+                              !includeRPackagesNode
+                                ? 'bg-primary text-primary-content'
+                                : 'bg-base-200 text-base-content/70 hover:bg-base-300'
+                            }`}
+                            onClick={() => setIncludeRPackagesNode(false)}
+                          >
+                            No
+                          </button>
+                        </div>
+                        {/* The liberal-proxy diagnostic is an admin tool: hidden from other users */}
+                        {includeRPackagesNode && isAdmin && (
+                          <div className="form-control mt-3">
+                            <label className="label cursor-pointer justify-start gap-3">
+                              <input
+                                type="checkbox"
+                                className="checkbox checkbox-warning"
+                                checked={rPackagesProxyLiberal}
+                                onChange={(e) => setRPackagesProxyLiberal(e.target.checked)}
+                              />
+                              <span className="label-text text-sm">
+                                Diagnostic: let the R node reach <strong>any</strong> domain (liberal proxy) instead of the two package
+                                repositories. Use once, in a test room, to read in the node&apos;s result which hosts the package installs
+                                contact (accessed_domains.txt); the allow-list is then set from that list.
+                              </span>
+                            </label>
+                          </div>
+                        )}
+                      </div>
                     </>
                   )}
                   
@@ -1346,14 +1549,21 @@ export function Nav() {
                           </div>
                         )}
                         <div className="p-3 bg-base-200 rounded-lg">
-                          <strong>Airlock Cohorts:</strong> {Object.entries(airlockSettings).filter(([_, v]) => v !== false).map(([k]) => k).join(', ') || 'None'}
+                          <strong>Airlock Cohorts:</strong> {Object.entries(effectiveSampleSettings().airlock).filter(([_, v]) => v).map(([k]) => k).join(', ') || 'None'}
                         </div>
                         <div className="p-3 bg-base-200 rounded-lg">
-                          <strong>Shuffled Samples:</strong> {Object.entries(shuffledSampleSettings).filter(([_, v]) => v !== false).map(([k]) => k).join(', ') || 'None'}
+                          <strong>Shuffled Samples:</strong> {Object.entries(effectiveSampleSettings().shuffled).filter(([_, v]) => v).map(([k]) => k).join(', ') || 'None'}
                         </div>
                         <div className="p-3 bg-base-200 rounded-lg">
                           <strong>Merge / pool nodes:</strong> {mergeChainOn ? 'Included' : 'Not included'}
                         </div>
+                        {mergeChainOn && (
+                          <div className="p-3 bg-base-200 rounded-lg">
+                            <strong>Merged cohorts:</strong> {mergeCohorts.length >= 2
+                              ? `${mergeCohorts.join(', ')} (node "merging-${mergeCohorts.length}-cohorts${mergeUseShuffled ? '-shuffled-samples' : ''}")`
+                              : `${mergeCohorts.join(', ') || 'None'} - fewer than 2, so no merge/pool nodes will be created`}
+                          </div>
+                        )}
                         {mergeChainOn && (
                           <div className="p-3 bg-base-200 rounded-lg">
                             <strong>Mapping Files:</strong> {availableMappingFiles.filter(m => selectedMappingFiles[m.filename] !== false).map(m => m.display_name).join(', ') || 'None'}
@@ -1364,6 +1574,9 @@ export function Nav() {
                             <strong>Merge / pool data source:</strong> {mergeUseShuffled ? 'Shuffled samples' : 'Full cohorts data'}
                           </div>
                         )}
+                        <div className="p-3 bg-base-200 rounded-lg">
+                          <strong>R compute node (load-R-packages):</strong> {includeRPackagesNode ? (rPackagesProxyLiberal ? 'Included, internet access to ANY domain (diagnostic)' : 'Included, internet access to the package repositories only') : 'Not included'}
+                        </div>
                       </div>
                       
                       <div className="flex flex-wrap gap-2 mt-6">
@@ -1420,16 +1633,19 @@ export function Nav() {
                     )}
                   </div>
                 </div>
-                <div className="mt-2 text-left">
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-xs px-1 gap-1.5 text-base-content/50 hover:text-base-content font-normal"
-                    onClick={() => setWizardMode('nocode')}
-                  >
-                    Or: switch to no-code DCRs
-                    <span className="badge badge-warning badge-xs font-semibold uppercase tracking-wide">Beta</span>
-                  </button>
-                </div>
+                {/* The way into the no-code wizard: offered on the first step only */}
+                {wizardStep === 0 && (
+                  <div className="mt-2 text-left">
+                    <button
+                      type="button"
+                      className="btn btn-ghost h-9 min-h-0 px-2 gap-2 text-lg text-base-content/50 hover:text-base-content font-normal"
+                      onClick={() => setWizardMode('nocode')}
+                    >
+                      Or: switch to no-code DCRs
+                      <span className="badge badge-warning badge-sm font-semibold uppercase tracking-wide">Beta</span>
+                    </button>
+                  </div>
+                )}
                 
                 {/* Loading and notification for wizard */}
                 {isLoading && (

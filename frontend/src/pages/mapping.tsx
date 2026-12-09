@@ -334,6 +334,7 @@ function MappingPreviewJsonTable({ data, sourceCohort }: MappingPreviewJsonTable
 
 import { useCohorts } from '@/components/CohortsContext';
 import {apiUrl, parseParticipantCount} from '@/utils';
+import {fetchEdaOutput} from '@/utils/variableStats';
 import LoginPrompt from '@/components/LoginPrompt';
 
 // ─── Graph View ────────────────────────────────────────────────────────────────
@@ -413,7 +414,7 @@ function MappingGraphView({ data, sourceCohort, cohortsData }: { data: RowData[]
     const cohortsToCheck = [sourceCohort, selectedTarget].filter(Boolean);
     cohortsToCheck.forEach(c => {
       if (!edaAvail[c]) {
-        fetch(`/api/cohort-eda-output/${encodeURIComponent(c)}`, { method: 'HEAD' })
+        fetchEdaOutput(c, { method: 'HEAD' })
           .then(r => setEdaAvail(prev => ({ ...prev, [c]: r.ok })))
           .catch(() => setEdaAvail(prev => ({ ...prev, [c]: false })));
       }
@@ -1073,7 +1074,7 @@ function CohortMetadataComparison({ cohortsData, sourceCohort, selectedTargets }
     setEdaLoading(true);
     Promise.all(
       cohortsToFetch.map(id =>
-        fetch(`/api/cohort-eda-output/${encodeURIComponent(id)}`, { credentials: 'include' })
+        fetchEdaOutput(id, { credentials: 'include' })
           .then(r => r.ok ? r.json() : null)
           .catch(() => null)
           .then(data => [id, data] as [string, any])
@@ -1191,8 +1192,9 @@ function CohortMetadataComparison({ cohortsData, sourceCohort, selectedTargets }
         render: (i) => {
           const e = getEdaEntry(i, varNames[i]);
           if (!e) return '—';
-          const obs = e['count of observations (ex. missing/empty)'];
-          return obs != null ? obs : '—';
+          // pre-July-2026 files: a number; since: "434 of 622 rows"
+          const obs = e['count of observations (ex. missing/empty)'] ?? e['count of valid observations'];
+          return obs != null ? String(obs) : '—';
         },
       },
       {
@@ -1200,8 +1202,10 @@ function CohortMetadataComparison({ cohortsData, sourceCohort, selectedTargets }
         render: (i) => {
           const e = getEdaEntry(i, varNames[i]);
           if (!e) return '—';
-          const m = e['count missing'];
-          if (!m) return '—';
+          // pre-July-2026 files: coded missing only; since: empty + coded missing together
+          const m = e['count missing total (% of all rows)'] ?? e['count missing'];
+          if (m === undefined || m === null) return '—';
+          if (String(m).trim() === '0') return '0%';
           const match = String(m).match(/\((\d+\.?\d*)%\)/);
           return match ? `${match[1]}%` : '—';
         },
@@ -1246,6 +1250,9 @@ function CohortMetadataComparison({ cohortsData, sourceCohort, selectedTargets }
         render: (i) => {
           const e = getEdaEntry(i, varNames[i]);
           if (!e) return '—';
+          // pre-July-2026 files: "a -> 55%\n\tb -> 19%"; since: "a -> 343 (55%); b -> 119 (19% / 18%)"
+          const flat = e['class balance (n, % of valid / % of all rows)'];
+          if (flat) return String(flat).split(/;\s*/).map(s => s.trim()).filter(s => s && !s.startsWith('...')).join(', ');
           const cb = e['class balance'];
           if (!cb) return '—';
           return String(cb).split(/\n\t?/).map(s => s.trim()).filter(Boolean).join(', ');
@@ -1421,6 +1428,9 @@ export default function MappingPage() {
   const [cachedFiles, setCachedFiles] = useState<any[]>([]);
   const [loadingCacheFiles, setLoadingCacheFiles] = useState(false);
   const [loadingCacheAction, setLoadingCacheAction] = useState<string | null>(null);
+  // Forced recompute of one cached pair from the cached pairs panel
+  const [recomputingPair, setRecomputingPair] = useState<{filename: string, label: string} | null>(null);
+  const [recomputeNotice, setRecomputeNotice] = useState<{kind: 'success' | 'error', text: string} | null>(null);
   
   // Reference to the mapping output section
   const mappingOutputRef = useRef<HTMLDivElement>(null);
@@ -1522,16 +1532,65 @@ export default function MappingPage() {
     }
   };
 
-  // Handle download of a cached mapping file
-  const handleCacheDownload = async (file: any) => {
+  // Recompute one cached pair, ignoring its cached CSV. The backend replaces
+  // the cached file only when the new run completes with rows.
+  const handleCacheRecompute = async (file: any) => {
+    const [source, target] = file.cohorts;
+    const label = `${source} → ${target}`;
+    setRecomputingPair({ filename: file.filename, label });
+    setRecomputeNotice(null);
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 50 * 60 * 1000); // 50 minutes, as for a new mapping
+    const startedAt = Date.now();
+    try {
+      const response = await fetch(`${apiUrl}/api/recompute-mapping-pair`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source_study: source, target_study: target }),
+        signal: controller.signal,
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(result.error || result.detail || `Failed to re-compute ${label}`);
+      }
+      const seconds = Math.round(result.duration_seconds ?? (Date.now() - startedAt) / 1000);
+      setRecomputeNotice({ kind: 'success', text: `${label} re-computed in ${formatComputeTime(seconds)}; the cached file was replaced.` });
+      await fetchCachedFiles();
+    } catch (err: any) {
+      setRecomputeNotice({
+        kind: 'error',
+        text: err?.name === 'AbortError'
+          ? `The re-compute of ${label} timed out after 50 minutes. It may still be running on the server; if it succeeds, the cached file is replaced and the new date appears here on reload.`
+          : (err?.message || `Failed to re-compute ${label}`),
+      });
+    } finally {
+      clearTimeout(timeoutId);
+      setRecomputingPair(null);
+    }
+  };
+
+  // Handle download of a cached mapping file, as stored (CSV) or folded into
+  // the JSON a mapping run writes (format 'json'; the backend converts).
+  const handleCacheDownload = async (file: any, format: 'csv' | 'json' = 'csv') => {
     setLoadingCacheAction(file.filename);
     try {
-      const response = await fetch(`${apiUrl}/api/get-cached-mapping-file/${encodeURIComponent(file.filename)}`, {
+      const params = new URLSearchParams();
+      if (format === 'json') {
+        params.set('format', 'json');
+        if (file.cohorts?.[0]) params.set('source', file.cohorts[0]);
+        if (file.cohorts?.[1]) params.set('target', file.cohorts[1]);
+      }
+      const query = params.toString() ? `?${params.toString()}` : '';
+      const response = await fetch(`${apiUrl}/api/get-cached-mapping-file/${encodeURIComponent(file.filename)}${query}`, {
         credentials: 'include',
       });
       if (!response.ok) throw new Error('Failed to fetch file');
       const blob = await response.blob();
-      const downloadFilename = response.headers.get('X-Filename') || file.filename;
+      // The server names the file in X-Filename (a .json name for the JSON folding); should the
+      // header not reach the browser, derive the name from the stored file's name instead.
+      const fallbackName = format === 'json' ? file.filename.replace(/\.csv$/i, '') + '.json' : file.filename;
+      const downloadFilename = response.headers.get('X-Filename') || fallbackName;
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -1887,7 +1946,7 @@ export default function MappingPage() {
 
         {/* Cached pairs panel - overlays source/target boxes */}
         {showCachePanel && (
-          <div className="absolute inset-x-0 top-10 z-10 p-4 border rounded-lg bg-base-100 shadow-lg flex flex-col overflow-auto" style={{minHeight: '400px', maxHeight: 'calc(100% - 2.5rem)' }}>
+          <div className="absolute left-1/2 -translate-x-1/2 w-[min(96vw,88rem)] top-10 z-10 p-4 border rounded-lg bg-base-100 shadow-lg flex flex-col overflow-auto" style={{minHeight: '400px', maxHeight: 'calc(100% - 2.5rem)' }}>
             <div className="flex justify-between items-center mb-2">
               <span className="text-sm font-semibold">Cached Pairs</span>
               <button
@@ -1895,6 +1954,18 @@ export default function MappingPage() {
                 onClick={() => setShowCachePanel(false)}
               >✕</button>
             </div>
+            {recomputingPair && (
+              <div className="mb-2 p-2 rounded text-sm bg-red-50 text-red-800 border border-red-200 flex items-center gap-2">
+                <span className="loading loading-spinner loading-xs"></span>
+                <span>Re-computing <strong>{recomputingPair.label}</strong> from scratch… this may take up to 45 minutes. The cached file is kept until the new run succeeds.</span>
+              </div>
+            )}
+            {recomputeNotice && !recomputingPair && (
+              <div className={`mb-2 p-2 rounded text-sm flex justify-between items-start gap-2 ${recomputeNotice.kind === 'success' ? 'bg-green-50 text-green-800 border border-green-200' : 'bg-red-50 text-red-800 border border-red-200'}`}>
+                <span>{recomputeNotice.kind === 'success' ? '✓ ' : ''}{recomputeNotice.text}</span>
+                <button className="btn btn-ghost btn-xs" onClick={() => setRecomputeNotice(null)}>✕</button>
+              </div>
+            )}
             {loadingCacheFiles ? (
               <div className="flex items-center gap-2 py-4 justify-center">
                 <span className="loading loading-spinner loading-sm"></span>
@@ -1904,7 +1975,7 @@ export default function MappingPage() {
               <p className="text-sm text-gray-500 text-center py-2">No cached mapping pairs found.</p>
             ) : (
               <div className="overflow-x-auto flex-1">
-                <table className="table table-zebra table-sm w-full">
+                <table className="table table-zebra table-sm min-w-full w-max">
                   <thead>
                     <tr>
                       <th className="bg-base-300 whitespace-nowrap">Cohorts</th>
@@ -1955,8 +2026,8 @@ export default function MappingPage() {
                         <td className="text-xs text-center whitespace-nowrap" title={file.compute ? `${file.compute.llm_calls} calls to ${file.compute.model || 'the LLM'} for ${file.compute.llm_pairs} variable pairs${file.compute.llm_cached ? ` (${file.compute.llm_cached} answered from the response cache)` : ''}` : undefined}>
                           {file.compute ? <>{file.compute.llm_calls} <span className="text-gray-400">/ {file.compute.llm_pairs} pairs</span></> : '—'}
                         </td>
-                        <td className="text-xs">
-                          <div className="flex gap-1">
+                        <td className="text-xs whitespace-nowrap">
+                          <div className="flex flex-nowrap gap-1">
                             <button
                               className="btn btn-xs btn-outline"
                               onClick={() => handleCachePreview(file)}
@@ -1972,11 +2043,28 @@ export default function MappingPage() {
                               {loadingCacheAction === file.filename ? <span className="loading loading-spinner loading-xs"></span> : 'Show graph'}
                             </button>
                             <button
-                              className="btn btn-xs btn-outline"
+                              className="btn btn-ghost h-5 min-h-0 px-1.5 text-[10px] font-normal normal-case border border-dashed border-gray-400 text-gray-600 hover:bg-gray-100 hover:border-gray-500 self-center"
                               onClick={() => handleCacheDownload(file)}
                               disabled={loadingCacheAction === file.filename}
+                              title="Download the cached mapping file as CSV"
                             >
-                              Download
+                              ⤓ CSV
+                            </button>
+                            <button
+                              className="btn btn-ghost h-5 min-h-0 px-1.5 text-[10px] font-normal normal-case border border-dashed border-gray-400 text-gray-600 hover:bg-gray-100 hover:border-gray-500 self-center"
+                              onClick={() => handleCacheDownload(file, 'json')}
+                              disabled={loadingCacheAction === file.filename}
+                              title="Download this pair as JSON, in the shape a mapping run produces (keyed by source variable)"
+                            >
+                              ⤓ JSON
+                            </button>
+                            <button
+                              className="btn btn-xs btn-outline border-red-300 text-red-700 bg-red-50 hover:bg-red-100 hover:border-red-400 hover:text-red-800"
+                              onClick={() => handleCacheRecompute(file)}
+                              disabled={recomputingPair !== null || loadingCacheAction === file.filename}
+                              title="Map this pair again from scratch, ignoring the cached result. The cached file is replaced when the new run succeeds."
+                            >
+                              {recomputingPair?.filename === file.filename ? <span className="loading loading-spinner loading-xs"></span> : 'Re-compute'}
                             </button>
                           </div>
                         </td>

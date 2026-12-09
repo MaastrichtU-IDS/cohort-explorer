@@ -1,4 +1,5 @@
 import csv
+import re
 from copy import deepcopy
 from typing import Any
 import fcntl
@@ -13,10 +14,13 @@ import decentriq_platform as dq
 from decentriq_platform.analytics import (
     AnalyticsDcrBuilder,
     Column,
+    FileContent,
     FormatType,
     PreviewComputeNodeDefinition,
     PythonComputeNodeDefinition,
     PythonEnvironmentComputeNodeDefinition,
+    ProxyConfiguration,
+    RComputeNodeDefinition,
     TableDataNodeDefinition,
     RawDataNodeDefinition
 )
@@ -27,7 +31,7 @@ from src.auth import get_current_user
 from src.config import settings
 from src.analysis_dcr_logging import log_dcr_event, read_events
 from src.eda_scripts import c1_data_dict_check, c2_save_to_json, c3_eda_data_profiling, longitudinal_analysis, shuffle_data
-from src.analysisDCR_scripts import data_fragment_script, visualization_script, merge_datasets_script, merged_data_fragment_script, merged_data_overview_script, merged_airlock_example_script
+from src.analysisDCR_scripts import data_fragment_script, visualization_script, merge_datasets_script, merged_data_fragment_script, merged_data_overview_script, merged_airlock_example_script, merge_overview_node_name, r_packages_script, r_ca_bundle_content, R_PACKAGES_NODE_NAME, R_CRAN_DOMAINS, R_CA_BUNDLE_FILE
 from src.mapping import resolve_selected_mapping_files
 from src.models import Cohort
 from src.utils import retrieve_cohorts_metadata, split_emails
@@ -41,7 +45,7 @@ try:
 except PackageNotFoundError:
     logger.warning("decentriq-platform is not installed")
 
-# Custom Python environment for the "merge-datasets" node.
+# Custom Python environment for the merge node (see merge_node_name).
 # The environment installs the `cohortpool` package directly from GitHub so it is
 # available inside the enclave.
 MERGE_ENV_NAME = "cohortpool_env"
@@ -81,11 +85,33 @@ else:
 # precedence caveat below: this can only take effect if the base image does
 # not already ship matplotlib.
 MERGE_ENV_REQUIREMENTS = f"{COHORTPOOL_GITHUB_URL}\nmatplotlib>=3.9\n"
-MERGE_NODE_NAME = "merge-datasets"
+
+
+def merge_node_name(n_cohorts: int, use_shuffled: bool = False) -> str:
+    """Name of the merge compute node: it states how many cohorts are pooled
+    ("merging-3-cohorts") and, when the shuffled samples are pooled instead of
+    the full cohort data, says so ("merging-3-cohorts-shuffled-samples"). Every
+    downstream node (fragment, airlock chain, example) is given this name as
+    the folder to read under /input/, so nothing else may hardcode it.
+    """
+    base = f"merging-{n_cohorts}-cohort{'s' if n_cohorts != 1 else ''}"
+    return f"{base}-shuffled-samples" if use_shuffled else base
+
+
 # Fixed airlock percentage for the merged/pooled dataset fragment. Deliberately
 # hardcoded (independent of the per-cohort airlock settings); make it a request
 # parameter if the need ever comes up.
 MERGED_AIRLOCK_PERCENTAGE = 20
+
+
+def parse_merge_cohorts(cohorts_request: dict[str, Any]) -> list[str] | None:
+    """The request's `merge_cohorts` (cohort ids the wizard's checkbox list left
+    ticked), or None when the field is absent or not a list, meaning every
+    cohort of the DCR."""
+    value = cohorts_request.get("merge_cohorts")
+    if not isinstance(value, list):
+        return None
+    return [str(c) for c in value]
 
 
 def dcr_data_owner_emails(cohort: Cohort) -> list[str]:
@@ -677,6 +703,9 @@ async def get_compute_dcr_definition(
     merge_use_shuffled: bool = False,
     nocode_analyses: list[dict] = None,
     include_merge_chain: bool = True,
+    include_r_packages_node: bool = False,
+    r_packages_proxy_liberal: bool = False,
+    merge_cohorts: list[str] | None = None,
 ) -> Any:
     # Request emails trimmed and lower-cased like everywhere else (split_emails,
     # build_dcr_participants), so a casing difference between the session email
@@ -713,7 +742,24 @@ async def get_compute_dcr_definition(
     # nodes to merge and pool the results?"). A single-cohort DCR is always
     # treated as "no": there is nothing to pool. When the chain is off the
     # mapping-file nodes are omitted too - they exist only to feed the merge.
-    if len(cohorts_request.get("cohorts", {})) < 2:
+    # Which of the DCR's cohorts feed the merge (wizard checkbox list under the
+    # "yes" answer; every cohort by default). None means all of them; names not
+    # in the request are ignored. Fewer than two merge cohorts leave nothing to
+    # pool, so the chain is omitted, with a warning when the user asked for it.
+    requested_cohort_ids = list(cohorts_request.get("cohorts", {}).keys())
+    if merge_cohorts is None:
+        merge_cohort_ids = list(requested_cohort_ids)
+    else:
+        wanted = {str(c) for c in merge_cohorts}
+        merge_cohort_ids = [c for c in requested_cohort_ids if c in wanted]
+    merge_warnings: list[str] = []
+    if len(requested_cohort_ids) < 2:
+        include_merge_chain = False
+    elif include_merge_chain and len(merge_cohort_ids) < 2 and not nocode_room:
+        msg = (f"Merge / pooling chain NOT added: {len(merge_cohort_ids)} cohort(s) selected "
+               f"for the merge, at least 2 are needed.")
+        logging.warning(msg)
+        merge_warnings.append(msg)
         include_merge_chain = False
     if not include_merge_chain:
         selected_mapping_files = []
@@ -1054,10 +1100,10 @@ async def get_compute_dcr_definition(
     # the participants, so the explorer can fetch results for the wizard's viewer.
     from src.nocode_scripts import nocode_analysis_script, nocode_node_name
 
-    # Human-readable notes about how the room was assembled (cohorts excluded
-    # from the merge, shuffled samples missing, chain omitted). Returned to the
-    # caller so the wizard can show them instead of the room silently changing shape.
-    merge_warnings: list[str] = []
+    # merge_warnings (defined above): human-readable notes about how the room was
+    # assembled (cohorts excluded from the merge, shuffled samples missing, chain
+    # omitted). Returned to the caller so the wizard can show them instead of
+    # the room silently changing shape.
     nocode_node_names: list[str] = []
     for gi, gspec in enumerate(nocode_analyses or [], start=1):
         gspec = dict(gspec)
@@ -1098,10 +1144,10 @@ async def get_compute_dcr_definition(
         nocode_node_names.append(g_node)
         logging.info(f"Added no-code analysis node '{g_node}' ({gspec.get('analysis', {}).get('kind')}) on {g_cohorts}")
 
-    # Add the "merge-datasets" node (single node regardless of the number of cohorts).
-    # It comes after all per-cohort data/visualization nodes and pools every cohort
-    # together using the `cohortpool` package installed from GitHub via a custom
-    # Python environment.
+    # Add the merge node (a single node, named after the number of cohorts it
+    # pools: merge_node_name). It comes after all per-cohort data/visualization
+    # nodes and pools the cohorts selected for the merge using the `cohortpool`
+    # package installed from GitHub via a custom Python environment.
     if nocode_room:
         # No merge/pooling chain (and therefore no merged-data airlock) in a
         # no-code room: cross-cohort harmonization happens inside its own node.
@@ -1117,7 +1163,7 @@ async def get_compute_dcr_definition(
         merge_warnings.append(msg)
         merge_use_shuffled = False
     studies_info = []
-    for cohort_id in ([] if (nocode_room or not include_merge_chain) else list(selected_cohorts.keys())):
+    for cohort_id in ([] if (nocode_room or not include_merge_chain) else [c for c in merge_cohort_ids if c in selected_cohorts]):
         raw_data_node_id = cohort_id.replace(" ", "-")
         metadata_node_id = f"{cohort_id.replace(' ', '-')}_metadata_dictionary"
 
@@ -1161,7 +1207,11 @@ async def get_compute_dcr_definition(
     # lowercased (see get_available_mapping_files), so we match them case-insensitively
     # against the real cohort ids to guarantee study_a/study_b reference the studies
     # by their exact names.
-    study_name_by_lower = {cid.lower(): cid for cid in selected_cohorts.keys()}
+    # Only mappings between two cohorts that are actually pooled are passed on:
+    # cohortpool resolves study_a/study_b against its `studies` dict, and a
+    # cohort left out of the merge is not in it.
+    merged_study_names = {s["study_name"] for s in studies_info}
+    study_name_by_lower = {cid.lower(): cid for cid in merged_study_names}
     merge_mappings_info = []
     for mapping in mapping_nodes:
         cohorts = mapping.get("cohorts", [])
@@ -1172,7 +1222,7 @@ async def get_compute_dcr_definition(
         if not study_a or not study_b:
             logging.warning(
                 f"Skipping mapping node '{mapping['node_name']}': could not match "
-                f"cohorts {cohorts[:2]} to selected studies {list(selected_cohorts.keys())}"
+                f"cohorts {cohorts[:2]} to the merged studies {sorted(merged_study_names)}"
             )
             continue
         merge_mappings_info.append({
@@ -1214,16 +1264,17 @@ async def get_compute_dcr_definition(
         # whether it pools the full cohort data or the shuffled samples: its
         # output holds the pooled dataset and cohortpool's patient-level files,
         # so it runs only as a dependency and the platform hides it. Its files
-        # reach participants only through "run-the-merge-and-create-airlock",
+        # reach participants only through the overview node (merge_overview_node_name),
         # which copies its .pdf report(s) alone (MERGE_EXPORT_EXTENSIONS). The
         # two cases differ only in their inputs and in the node's name, which
         # says when it pools the shuffled samples.
-        merge_node_name = "merge-shuffled-samples" if merge_use_shuffled else MERGE_NODE_NAME
+        merge_node = merge_node_name(len(studies_info), merge_use_shuffled)
         study_data_nodes = [s["data_node"] for s in studies_info]
-        merge_dependencies = list(dict.fromkeys(study_data_nodes + list(metadata_nodes) + [m["node_name"] for m in mapping_nodes]))
+        merged_metadata_nodes = [s["dict_node"] for s in studies_info if s["dict_node"] in metadata_nodes]
+        merge_dependencies = list(dict.fromkeys(study_data_nodes + merged_metadata_nodes + [m["node_name"] for m in merge_mappings_info]))
         builder.add_node_definition(
             PythonComputeNodeDefinition(
-                name=merge_node_name,
+                name=merge_node,
                 script=merge_datasets_script(studies_info, merge_mappings_info, is_shuffled_data=merge_use_shuffled),
                 dependencies=merge_dependencies,
                 custom_environment=MERGE_ENV_NAME,
@@ -1237,7 +1288,7 @@ async def get_compute_dcr_definition(
             )
         )
         logging.info(
-            f"Added '{merge_node_name}' node using custom env '{MERGE_ENV_NAME}' "
+            f"Added '{merge_node}' node using custom env '{MERGE_ENV_NAME}' "
             f"with {len(studies_info)} studies and {len(merge_mappings_info)} mapping(s); "
             "no direct analysts — accessible only via its airlock chain"
         )
@@ -1257,8 +1308,8 @@ async def get_compute_dcr_definition(
         builder.add_node_definition(
             PythonComputeNodeDefinition(
                 name=merge_fragment_node_name,
-                script=merged_data_fragment_script(merge_node_name, merged_patient_id_cols, merge_airlock_percentage),
-                dependencies=[merge_node_name]
+                script=merged_data_fragment_script(merge_node, merged_patient_id_cols, merge_airlock_percentage),
+                dependencies=[merge_node]
             )
         )
 
@@ -1278,8 +1329,9 @@ async def get_compute_dcr_definition(
         # accessed in production mode (only in Development mode), so this node
         # depends on the merge node DIRECTLY and reads the full pooled output —
         # but writes only aggregate characteristics (shape, patients per study,
-        # per-column completeness) plus cohortpool's harmonization/mapping
-        # reports. It also depends on the fragment node so that running it
+        # per-column completeness, and for every column the same figures and
+        # statistics as the per-cohort visualization nodes) plus cohortpool's
+        # harmonization/mapping reports. It also depends on the fragment node so that running it
         # computes the fragment and thereby populates the airlock for
         # Development-mode use. Every participant can run it.
         # Of the merge node's files it exports only the .pdf report(s)
@@ -1287,12 +1339,13 @@ async def get_compute_dcr_definition(
         # whether the merge pools the full cohort data or the shuffled samples;
         # the pooled dataset, the patient-level files and every other file type
         # stay inside the enclave.
-        merge_check_node_name = "run-the-merge-and-create-airlock"
+        merge_check_node_name = merge_overview_node_name(len(studies_info), merge_use_shuffled)
         builder.add_node_definition(
             PythonComputeNodeDefinition(
                 name=merge_check_node_name,
-                script=merged_data_overview_script(merge_node_name, merge_preview_node_name),
-                dependencies=[merge_node_name, merge_fragment_node_name]
+                script=merged_data_overview_script(merge_node, merge_preview_node_name, len(studies_info)),
+                enable_logs_on_error=True,
+                dependencies=[merge_node, merge_fragment_node_name]
             )
         )
         for p_email in participants:
@@ -1307,8 +1360,8 @@ async def get_compute_dcr_definition(
         builder.add_node_definition(
             PythonComputeNodeDefinition(
                 name=merge_example_node_name,
-                script=merged_airlock_example_script(merge_preview_node_name, merge_node_name),
-                dependencies=[merge_node_name]
+                script=merged_airlock_example_script(merge_preview_node_name, merge_node),
+                dependencies=[merge_node]
             )
         )
         for p_email in participants:
@@ -1331,6 +1384,66 @@ async def get_compute_dcr_definition(
                + ".")
         logging.warning(msg)
         merge_warnings.append(msg)
+
+    # Optional R compute node (wizard question on the Merging & Pooling step).
+    # It installs a fixed list of R packages at run time - its only outbound
+    # access being the package repositories in R_CRAN_DOMAINS
+    # (ProxyConfiguration.allow_list, recorded by the platform in
+    # accessed_domains.txt of its result) - loads them, and runs a few basic
+    # statistics and plots with some of them over every cohort: the full data
+    # file when the owner has uploaded it, the cohort's shuffled sample
+    # otherwise. So it depends on the data and shuffled-sample nodes directly,
+    # never on the merge node (which needs every full dataset), and can be run
+    # before all the data is in. Writes aggregates only, like the per-cohort
+    # visualization scripts; every participant can run it. Not in no-code
+    # rooms, which carry no starter scripts.
+    if include_r_packages_node and not nocode_room:
+        r_inputs, r_dependencies = [], []
+        for cohort_id in selected_cohorts.keys():
+            node_id = cohort_id.replace(" ", "-")
+            full = node_id if node_id in data_nodes else None
+            shuffled = shuffled_nodes.get(cohort_id)
+            if not full and not shuffled:
+                continue
+            r_inputs.append({
+                "label": node_id,
+                "path": f"/input/{full}" if full else None,
+                "fallback": f"/input/{shuffled}" if shuffled else None,
+                "source": (f"full data file /input/{full}" if full else "no full data node") +
+                          (f", shuffled sample /input/{shuffled} while the full data is not uploaded" if shuffled else ", no shuffled sample in this room"),
+            })
+            r_dependencies += [n for n in (full, shuffled) if n]
+        r_dependencies = list(dict.fromkeys(r_dependencies))
+        if r_inputs:
+            # Diagnostic mode (wizard checkbox): any domain, so that the
+            # result's accessed_domains.txt reveals every host the installs
+            # contact; the regular allow-list is then set from it.
+            proxy = ProxyConfiguration.liberal() if r_packages_proxy_liberal else ProxyConfiguration.allow_list(R_CRAN_DOMAINS)
+            builder.add_node_definition(
+                RComputeNodeDefinition(
+                    name=R_PACKAGES_NODE_NAME,
+                    script=r_packages_script(r_inputs, liberal_proxy=r_packages_proxy_liberal),
+                    # Mozilla's CA bundle, mounted at /input/code/cacert.pem: the
+                    # image's OpenSSL has no certificate store of its own.
+                    additional_files=[FileContent(name=R_CA_BUNDLE_FILE, content=r_ca_bundle_content())],
+                    dependencies=r_dependencies,
+                    enable_logs_on_error=True,
+                    enable_logs_on_success=True,
+                    proxy_configuration=proxy,
+                )
+            )
+            for p_email in participants:
+                participants[p_email]["analyst_of"].add(R_PACKAGES_NODE_NAME)
+            logging.info(
+                f"Added R compute node '{R_PACKAGES_NODE_NAME}' (internet access: {'ANY domain - diagnostic' if r_packages_proxy_liberal else ', '.join(R_CRAN_DOMAINS)}) "
+                f"reading {[i['path'] or i['fallback'] for i in r_inputs]} (shuffled samples as fallback); every participant may run it"
+            )
+        else:
+            msg = f"R compute node '{R_PACKAGES_NODE_NAME}' NOT added: the room has no data node for it to read."
+            logging.warning(msg)
+            merge_warnings.append(msg)
+    elif include_r_packages_node:
+        logging.info("No-code room: R compute node intentionally not added")
 
     # Grant all participants (data owners and analysts) access to preview fragment nodes
     for p_email in participants.keys():
@@ -1393,6 +1506,9 @@ async def create_live_compute_dcr(
     merge_use_shuffled: bool = False,
     nocode_analyses: list[dict] = None,
     include_merge_chain: bool = True,
+    include_r_packages_node: bool = False,
+    r_packages_proxy_liberal: bool = False,
+    merge_cohorts: list[str] | None = None,
 ) -> dict[str, Any]:
     """Create and publish a live compute DCR that is immediately available for use.
     
@@ -1416,7 +1532,7 @@ async def create_live_compute_dcr(
     logging.info(f"Starting live compute DCR creation for user {user['email']} at {start_time}")
     
     # Step 1: Create the DCR definition (reuse existing logic)
-    dcr_definition, dcr_title, participants, mapping_nodes, merge_warnings, nocode_node_names = await get_compute_dcr_definition(cohorts_request, user, client, include_shuffled_samples, additional_analysts, airlock_settings, dcr_name, excluded_data_owners, selected_mapping_files, include_mapping_upload_slot, research_question, merge_use_shuffled, nocode_analyses, include_merge_chain)
+    dcr_definition, dcr_title, participants, mapping_nodes, merge_warnings, nocode_node_names = await get_compute_dcr_definition(cohorts_request, user, client, include_shuffled_samples, additional_analysts, airlock_settings, dcr_name, excluded_data_owners, selected_mapping_files, include_mapping_upload_slot, research_question, merge_use_shuffled, nocode_analyses, include_merge_chain, include_r_packages_node, r_packages_proxy_liberal, merge_cohorts)
     
     # Step 2: Publish the DCR to Decentriq with retry logic for race conditions
     import time
@@ -1794,6 +1910,14 @@ async def api_create_live_compute_dcr(
     # Whether to add the merge/pool compute chain at all (wizard question).
     # Defaults to True; a single-cohort request is forced to False downstream.
     include_merge_chain = bool(cohorts_request.get("include_merge_chain", True))
+    # Which cohorts feed the merge (wizard checkbox list). Absent -> all of them.
+    merge_cohorts = parse_merge_cohorts(cohorts_request)
+
+    # Whether to add the "load-R-packages" R compute node (wizard question on
+    # the Merging & Pooling step). Defaults to False.
+    include_r_packages_node = bool(cohorts_request.get("include_r_packages_node", False))
+    # Diagnostic: give that node a liberal proxy (any domain) instead of the allow-list.
+    r_packages_proxy_liberal = include_r_packages_node and bool(cohorts_request.get("r_packages_proxy_liberal", False))
 
     # No-code DCR analysis specs from the /nocode-dcr wizard, if any.
     nocode_analyses = cohorts_request.get("nocode_analyses", []) or []
@@ -1839,12 +1963,15 @@ async def api_create_live_compute_dcr(
         selected_mapping_files=[m.get("filename") for m in (selected_mapping_files or []) if isinstance(m, dict)],
         include_mapping_upload_slot=include_mapping_upload_slot,
         include_merge_chain=include_merge_chain,
+        merge_cohorts=merge_cohorts,
+        include_r_packages_node=include_r_packages_node,
+        r_packages_proxy_liberal=r_packages_proxy_liberal,
         participants=participants_for_log,
     )
 
     # Create and publish the live compute DCR
     try:
-        result = await create_live_compute_dcr(cohorts_request, user, client, include_shuffled_samples, additional_analysts, airlock_settings, dcr_name, excluded_data_owners, selected_mapping_files, include_mapping_upload_slot, research_question, merge_use_shuffled, nocode_analyses, include_merge_chain)
+        result = await create_live_compute_dcr(cohorts_request, user, client, include_shuffled_samples, additional_analysts, airlock_settings, dcr_name, excluded_data_owners, selected_mapping_files, include_mapping_upload_slot, research_question, merge_use_shuffled, nocode_analyses, include_merge_chain, include_r_packages_node, r_packages_proxy_liberal, merge_cohorts)
         duration_ms = int((datetime.now() - publish_started_at).total_seconds() * 1000)
         log_dcr_event(
             "dcr_publish_succeeded",
@@ -1928,7 +2055,7 @@ async def api_get_compute_dcr_definition(
         include_shuffled_samples=include_shuffled_samples,
     )
 
-    dcr_definition, _dcr_title, _participants, _mapping_nodes, _merge_warnings, _nocode = await get_compute_dcr_definition(cohorts_request, user, client, include_shuffled_samples, dcr_name=dcr_name, include_merge_chain=bool(cohorts_request.get("include_merge_chain", True)))
+    dcr_definition, _dcr_title, _participants, _mapping_nodes, _merge_warnings, _nocode = await get_compute_dcr_definition(cohorts_request, user, client, include_shuffled_samples, dcr_name=dcr_name, include_merge_chain=bool(cohorts_request.get("include_merge_chain", True)), include_r_packages_node=bool(cohorts_request.get("include_r_packages_node", False)), r_packages_proxy_liberal=bool(cohorts_request.get("r_packages_proxy_liberal", False)), merge_cohorts=parse_merge_cohorts(cohorts_request))
 
     # Generate DCR config JSON
     dcr_config_json = { "dataScienceDataRoom": dcr_definition.high_level }
@@ -2138,7 +2265,32 @@ def run_computation_get_output(dcr_id: str, background_tasks: BackgroundTasks, u
     os.makedirs(storage_dir, mode=0o777, exist_ok=True)
     result.extractall(str(storage_dir))
     if longitudinal_result is not None:
-        longitudinal_result.extractall(str(storage_dir))
+        # Both nodes write a data_issues.json. Unpacked into the same folder, the
+        # longitudinal one replaced c3's, so it is kept under its own name.
+        # (Provision DCRs from 2026-11-26 on write that name themselves.)
+        for member in longitudinal_result.namelist():
+            if member.endswith("/"):
+                continue
+            name = os.path.basename(member)
+            if name == "data_issues.json":
+                name = "data_issues_longitudinal.json"
+            with open(os.path.join(storage_dir, name), "wb") as f:
+                f.write(longitudinal_result.read(member))
+
+    # c1's comparison of the dictionary's variable names with the data's column
+    # names (names only, no values), for the data quality page: variables
+    # missing from the data (I1) and columns missing from the dictionary (I2).
+    # c1 has already run as a dependency of c3, so this only collects its output.
+    try:
+        c1_result = dcr.get_node("c1_data_dict_check").run_computation_and_get_results_as_zip()
+        wanted = {"in_dictionary_not_in_dataset.csv", "in_dataset_not_in_dictionary.csv"}
+        for member in c1_result.namelist():
+            name = os.path.basename(member)
+            if name in wanted:
+                with open(os.path.join(storage_dir, name), "wb") as f:
+                    f.write(c1_result.read(member))
+    except Exception as e:
+        logging.warning(f"DCR {dcr_id}: could not collect the c1 name comparison: {e}")
     os.sync()
 
     # Update this cohort's EDA markers (eda_version / has_longitudinal) in the
@@ -2201,7 +2353,15 @@ def run_shuffle_get_output(dcr_id: str, user: Any = Depends(get_current_user)):
     os.makedirs(storage_dir, mode=0o777, exist_ok=True)
     result.extractall(str(storage_dir))
     os.sync()
-    
+
+    # The cohort card shows when the shuffled sample was generated (read from
+    # the file's date into the cache): refresh it now that the file is written.
+    try:
+        from src.cohort_cache import refresh_cohort_eda_status
+        refresh_cohort_eda_status(cohort_id)
+    except Exception as e:
+        logging.warning(f"Could not refresh the file dates for cohort {cohort_id}: {e}")
+
     return {
         "status": "success",
         "saved_path": str(storage_dir),
@@ -2712,7 +2872,7 @@ def _fetch_dcr_details(client: Any, dcr_id: str) -> dict[str, Any]:
     nodes = []
     for node_def in getattr(dcr, "node_definitions", []) or []:
         node_info = {"name": getattr(node_def, "name", None), "type": type(node_def).__name__}
-        if node_info["type"] in ("PreviewComputeNodeDefinition", "PythonComputeNodeDefinition"):
+        if node_info["type"] in ("PreviewComputeNodeDefinition", "PythonComputeNodeDefinition", "RComputeNodeDefinition"):
             script = getattr(node_def, "script", None)
             if script:
                 node_info["script"] = str(script).split("\n")[0]
@@ -2925,13 +3085,79 @@ def _dcr_managers(record: dict[str, Any]) -> list[str]:
     ]
 
 
+_TITLE_CREATOR_RE = re.compile(r"created\s+by\s+([^\s<>()\[\]]+@[^\s<>()\[\]]+)\s*$", re.IGNORECASE)
+
+# The app's own records of who created a room, consulted when the platform
+# cannot tell (the service account is the only manager since October 2026).
+_creator_records_cache: dict[str, Any] = {"mtime": None, "by_id": {}}
+
+
+def _creators_from_app_records() -> dict[str, str]:
+    """{dcr_id: creator email} from the explorer's own logs: the analysis DCR
+    event log (dcr_publish_succeeded carries dcr_id and user_email), the
+    no-code room records (created_by) and the provision log ("User")."""
+    out: dict[str, str] = {}
+    try:
+        for ev in read_events():
+            if ev.get("event") == "dcr_publish_succeeded" and ev.get("dcr_id") and ev.get("user_email"):
+                out.setdefault(ev["dcr_id"], str(ev["user_email"]).strip().lower())
+    except Exception as exc:
+        logging.debug("creator lookup: event log unavailable: %s", exc)
+    try:
+        from src.nocode import ROOMS_DIR
+        if os.path.isdir(ROOMS_DIR):
+            for fname in os.listdir(ROOMS_DIR):
+                if fname.endswith(".json"):
+                    with open(os.path.join(ROOMS_DIR, fname), encoding="utf-8") as fh:
+                        info = json.load(fh)
+                    if info.get("dcr_id") and info.get("created_by"):
+                        out.setdefault(info["dcr_id"], str(info["created_by"]).strip().lower())
+    except Exception as exc:
+        logging.debug("creator lookup: no-code records unavailable: %s", exc)
+    try:
+        with open("/data/provisions_log.jsonl") as f:
+            for entry in json.load(f):
+                if entry.get("DCR_id") and entry.get("User"):
+                    out.setdefault(entry["DCR_id"], str(entry["User"]).strip().lower())
+    except Exception:
+        pass
+    return out
+
+
+def _creator_from_app_records(dcr_id: str) -> str | None:
+    """Cached per process; rebuilt when the event log folder changes."""
+    try:
+        logs_dir = os.path.join(settings.data_folder, "logs")
+        marker = max((os.path.getmtime(os.path.join(logs_dir, f)) for f in os.listdir(logs_dir)), default=None) if os.path.isdir(logs_dir) else None
+    except Exception:
+        marker = None
+    if _creator_records_cache["mtime"] != marker or not _creator_records_cache["by_id"]:
+        _creator_records_cache["by_id"] = _creators_from_app_records()
+        _creator_records_cache["mtime"] = marker
+    return _creator_records_cache["by_id"].get(dcr_id)
+
+
 def _dcr_creator(record: dict[str, Any]) -> str | None:
-    """The DCR's creator: its owner (manager) on Decentriq, or None if unknown."""
+    """The person who created the DCR in the explorer. In order:
+    1. a manager (Owner) that is not the service account - rooms published
+       with the user as owner, before the service account became sole manager;
+    2. the explorer's own creation records (event log, no-code room files,
+       provision log), matched on the DCR id;
+    3. the title's "... - created by <email>" suffix, which both room builders append;
+    4. the first manager (the service account) for old rooms with none of the above."""
     managers = _dcr_managers(record)
-    # DCRs published with the service account as an extra manager: the creator
-    # is the other manager (list order is not reliable).
     users = [m for m in managers if not _is_service_account(m)]
-    return users[0] if users else (managers[0] if managers else None)
+    if users:
+        return users[0]
+    dcr_id = record.get("id") or ""
+    if dcr_id:
+        from_records = _creator_from_app_records(dcr_id)
+        if from_records:
+            return from_records
+    m = _TITLE_CREATOR_RE.search(record.get("title") or "")
+    if m:
+        return m.group(1).strip().lower()
+    return managers[0] if managers else None
 
 
 def _is_service_account(email: str | None) -> bool:
@@ -2949,6 +3175,10 @@ def _with_deactivation(records: list[dict[str, Any]], email: str) -> list[dict[s
         info = deactivated.get(record.get("id") or "")
         stopped = bool(info) or bool(record.get("isStopped"))
         creator = _dcr_creator(record)
+        managers = _dcr_managers(record)
+        # The explorer can stop a room itself when the service account holds
+        # the manager permission; the creator (or the service account) may ask it to.
+        service_is_manager = any(_is_service_account(m) for m in managers)
         out.append({
             **record,
             "creator": creator,
@@ -2957,8 +3187,8 @@ def _with_deactivation(records: list[dict[str, Any]], email: str) -> list[dict[s
             "deactivated_by": (info or {}).get("by"),
             # Records written before "source" existed come from stops made in My DCRs.
             "deactivated_source": ((info or {}).get("source") or "explorer") if info else None,
-            "can_deactivate": not stopped and creator is not None and creator == email,
-            "deactivate_in_app": _is_service_account(creator),
+            "can_deactivate": not stopped and ((creator is not None and creator == email) or (service_is_manager and _is_service_account(email))),
+            "deactivate_in_app": service_is_manager,
         })
     return out
 
@@ -3045,8 +3275,11 @@ async def api_deactivate_dcr(dcr_id: str, user: Any = Depends(get_current_user))
     if record is None:
         raise HTTPException(status_code=404, detail="DCR not found among your Data Clean Rooms")
     creator = _dcr_creator(record)
-    if creator != user_email or not _is_service_account(creator):
-        raise HTTPException(status_code=403, detail="Only the service account can deactivate a DCR it owns from here")
+    service_is_manager = any(_is_service_account(m) for m in _dcr_managers(record))
+    if not service_is_manager:
+        raise HTTPException(status_code=403, detail="This DCR is not managed by the explorer's service account: its owner stops it on the Decentriq platform")
+    if creator != user_email and not _is_service_account(user_email):
+        raise HTTPException(status_code=403, detail="Only the creator of this DCR (or the service account) can deactivate it from here")
     import asyncio
     try:
         await asyncio.to_thread(_stop_dcr_as_service_account, dcr_id)
