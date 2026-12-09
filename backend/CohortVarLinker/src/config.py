@@ -103,7 +103,10 @@ class Settings:
         "required_omops": [4152194, 4154790],                 # SBP, DBP
         "category": "measurement",
         "data_type": "continuous_variable",
-        "formula": "MAP = DBP + (SBP - DBP)/3"
+        "formula": "MAP = DBP + (SBP - DBP)/3",
+        # when several variables qualify for one input at a visit, keep these:
+        # lying SBP (SNOMED 407556006), lying DBP (SNOMED 407557002)
+        "preferred_input_omops": [4248525, 4236281]
     },
     {
         "name": "Pulse_Pressure",
@@ -114,7 +117,10 @@ class Settings:
         "required_omops": [4152194, 4154790],                 # SBP, DBP
         "category": "measurement",
         "data_type": "continuous_variable",
-        "formula": "PP = SBP - DBP"
+        "formula": "PP = SBP - DBP",
+        # when several variables qualify for one input at a visit, keep these:
+        # lying SBP (SNOMED 407556006), lying DBP (SNOMED 407557002)
+        "preferred_input_omops": [4248525, 4236281]
     },
     {
         "name": "Body_Surface_Area_m2",

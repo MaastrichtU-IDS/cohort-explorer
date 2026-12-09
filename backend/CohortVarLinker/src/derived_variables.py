@@ -136,8 +136,14 @@ def check_condition(condition: dict, input_ids: Set[int], nodes: Iterable[Any], 
     return "all" if lo >= 0 else "none" if hi < 0 else "some"
 
 
-def _input_names(context: dict, input_ids: List[Set[int]], side: str, visit: str) -> str:
-    """Variables on `side` the derived variable is computed from at `visit`, '|'-joined."""
+def _input_names(context: dict, input_ids: List[Set[int]], side: str, visit: str,
+                 preferred: Set[int] = frozenset()) -> str:
+    """Variables on `side` the derived variable is computed from at `visit`, '|'-joined.
+
+    When several variables qualify for one input, those with a preferred concept
+    (definition "preferred_input_omops", e.g. lying over standing blood pressure)
+    are kept; without one, all are listed.
+    """
     id_key = "somop_id" if side == "source" else "tomop_id"
     visit_key = "source_visit" if side == "source" else "target_visit"
     names: List[str] = []
@@ -146,6 +152,9 @@ def _input_names(context: dict, input_ids: List[Set[int]], side: str, visit: str
         if not rows:
             rows = [r for r in _rows_with_ids(context["mapped"], ids, id_key)
                     if _visit(r.get(visit_key)) == visit]
+        id_key_row = "omop_id" if rows and "omop_id" in rows[0] else id_key
+        best = [r for r in rows if _as_int(r.get(id_key_row)) in preferred]
+        rows = best or rows
         names.extend(str(r[side]) for r in rows if r.get(side))
     return "|".join(dict.fromkeys(names))
 
@@ -170,6 +179,7 @@ def derived_variable_rows(
     code, label = definition["code"], definition["label"]
     omop_id = int(definition["omop_id"])
     condition = definition.get("condition")
+    preferred = {int(i) for i in definition.get("preferred_input_omops", [])}
 
     source_has = _rows_with_ids(context["source"], derived_ids)
     target_has = _rows_with_ids(context["target"], derived_ids)
@@ -239,9 +249,9 @@ def derived_variable_rows(
             "source_derivation_condition": checks["source"],
             "target_derivation_condition": checks["target"],
             # input variables of a computed side; blank where the study has the variable
-            "source_derivation_inputs": _input_names(context, input_ids, "source", src_visit)
+            "source_derivation_inputs": _input_names(context, input_ids, "source", src_visit, preferred)
                                         if source_name == derived_name else "",
-            "target_derivation_inputs": _input_names(context, input_ids, "target", tgt_visit)
+            "target_derivation_inputs": _input_names(context, input_ids, "target", tgt_visit, preferred)
                                         if target_name == derived_name else "",
         }
         rows.append(row)
