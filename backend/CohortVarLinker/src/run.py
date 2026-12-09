@@ -20,6 +20,7 @@ from dataclasses import asdict
 from .utils import setup_logger
 from .neuro_matcher import NeuroSymbolicMatcher
 from .variable_profile import VariableProfile
+from .distribution_check import check_distribution
 from .graph_similarity import compute_context_scores
 from .utils import execute_query,canonical_var_key,build_visit_universe
 
@@ -307,6 +308,8 @@ class StudyMapper:
             node.statistics = Statistics(
                 min_val=_safe_float(p.get("min_val")),
                 max_val=_safe_float(p.get("max_val")),
+                q1=_safe_float(p.get("q1")),
+                q3=_safe_float(p.get("q3")),
             )
             node.data_type = p.get("data_type") or node.data_type or ""
 
@@ -594,6 +597,13 @@ class StudyMapper:
                 verdict = decide(mapping_mode, struct_ev, llm_evidence.get(idx), llm_use, tp)
                 
                 details, status = verdict.to_legacy_tuple()
+                # Post-processing: do the graph's EDA quartiles support the
+                # verdict? Reported only; the verdict is not changed.
+                if verdict.level in (MatchLevel.IDENTICAL, MatchLevel.COMPATIBLE):
+                    dist = check_distribution(src_col.get_by_name(s.name) or s,
+                                              tgt_col.get_by_name(t.name) or t)
+                    if dist:
+                        details["distribution_check"], details["distribution_note"] = dist
                 llm_hv = (details.get("harmonized_variable") or "").strip()
                 same_concept = (
                     s.main_id is not None

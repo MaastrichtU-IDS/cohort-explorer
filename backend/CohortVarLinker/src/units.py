@@ -1,5 +1,4 @@
 """units.py — Deterministic unit comparison for continuous variables.
-
 Decides how two study units relate, using pint for the arithmetic so no
 conversion factor is hand-maintained:
 
@@ -11,7 +10,7 @@ conversion factor is hand-maintained:
   unparseable           not sure: not a unit, not understood, or not safe to read
                         (DD-MM-YYYY, {score}, degC, MG — megagauss or milligram?)
 
-The rule throughout: give a factor only when the reading is unambiguous, and
+Rule: give a factor only when the reading is unambiguous, and
 otherwise say "not sure" so the pair is left to the semantic check. A
 confident wrong factor is worse than none.
 

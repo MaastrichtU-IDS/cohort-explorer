@@ -136,6 +136,20 @@ def check_condition(condition: dict, input_ids: Set[int], nodes: Iterable[Any], 
     return "all" if lo >= 0 else "none" if hi < 0 else "some"
 
 
+def _input_names(context: dict, input_ids: List[Set[int]], side: str, visit: str) -> str:
+    """Variables on `side` the derived variable is computed from at `visit`, '|'-joined."""
+    id_key = "somop_id" if side == "source" else "tomop_id"
+    visit_key = "source_visit" if side == "source" else "target_visit"
+    names: List[str] = []
+    for ids in input_ids:
+        rows = [r for r in _rows_with_ids(context[side], ids) if _visit(r.get("visit")) == visit]
+        if not rows:
+            rows = [r for r in _rows_with_ids(context["mapped"], ids, id_key)
+                    if _visit(r.get(visit_key)) == visit]
+        names.extend(str(r[side]) for r in rows if r.get(side))
+    return "|".join(dict.fromkeys(names))
+
+
 def _name_for_visit(rows: list, visit: str, default: str, key: str) -> str:
     for row in rows:
         if _visit(row.get("visit")) == visit:
@@ -224,6 +238,11 @@ def derived_variable_rows(
             "transformation_rule": rule,
             "source_derivation_condition": checks["source"],
             "target_derivation_condition": checks["target"],
+            # input variables of a computed side; blank where the study has the variable
+            "source_derivation_inputs": _input_names(context, input_ids, "source", src_visit)
+                                        if source_name == derived_name else "",
+            "target_derivation_inputs": _input_names(context, input_ids, "target", tgt_visit)
+                                        if target_name == derived_name else "",
         }
         rows.append(row)
     return rows

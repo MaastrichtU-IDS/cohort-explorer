@@ -219,6 +219,8 @@ class SPARQLQueryBuilder:
         (SAMPLE(?_data_type_val) AS ?data_type_val)
         (MAX(?_min_v)            AS ?min_val)
         (MAX(?_max_v)            AS ?max_val)
+        (MAX(?_q1_v)             AS ?q1_val)
+        (MAX(?_q3_v)             AS ?q3_val)
         # COALESCE: on Oxigraph >= 0.4.7 one unbound value (e.g. a category with
         # no OMOP code) blanks the whole GROUP_CONCAT for the variable. The ""
         # parts it leaves are skipped by the parser (_split_labels / _split_ids).
@@ -259,6 +261,18 @@ class SPARQLQueryBuilder:
             ?statUri {T.has_part} ?maxPart .
             ?maxPart a {T.maximum_value} ;
             {T.has_value} ?_max_v .
+        }}
+
+            OPTIONAL {{
+            ?statUri {T.has_part} ?q1Part .
+            ?q1Part a {T.first_quartile} ;
+            {T.has_value} ?_q1_v .
+        }}
+
+            OPTIONAL {{
+            ?statUri {T.has_part} ?q3Part .
+            ?q3Part a {T.third_quartile} ;
+            {T.has_value} ?_q3_v .
         }}
 
         #unit
