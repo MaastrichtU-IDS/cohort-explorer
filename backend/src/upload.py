@@ -2442,7 +2442,8 @@ def check_cohorts_sheet(filepath: str) -> dict[str, Any]:
     if absent:
         shown = " and ".join('"Morbidity ICD10 ' + c.rsplit(" ", 1)[1].capitalize() + '"' for c in absent)
         problems.append(f'The "Descriptions" sheet has no {shown} column{"s" if len(absent) > 1 else ""}. '
-                        f"Both are required; each cell holds the values separated by a semicolon.")
+                        f"Both columns are required (a row's cells may be empty); several values in a cell "
+                        f"are separated by a semicolon.")
     if "study name" not in df.columns:
         problems.append('The "Descriptions" sheet has no "Study Name" column, so no cohort can be read. '
                         f"Its columns: {', '.join(str(c) for c in df.columns)}.")
@@ -2477,7 +2478,8 @@ def check_cohorts_sheet(filepath: str) -> dict[str, Any]:
                                     f"Data access in Decentriq is granted by these addresses.")
         codes = split_semicolon_list(row.get(ICD10_CODE_COLUMN))
         terms = split_semicolon_list(row.get(ICD10_TERM_COLUMN))
-        if len(codes) != len(terms):
+        # Either cell may be empty for a row; codes and terms given together should pair up.
+        if codes and terms and len(codes) != len(terms):
             warnings.append(f'Row {line} ({name}): "Morbidity ICD10 Code" has {len(codes)} value(s) and '
                             f'"Morbidity ICD10 Term" has {len(terms)}; they should pair up one to one.')
         parents = str(row.get("part of study", "")).strip()

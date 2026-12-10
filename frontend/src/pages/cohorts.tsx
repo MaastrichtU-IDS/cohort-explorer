@@ -56,7 +56,9 @@ const normalizeText = (text: string): string =>
     .replace(/[_\-.,—]/g, ' ');
 
 // Helper function to check if text matches search terms (reusable)
-const matchesSearchTerms = (text: string | null | undefined, searchTerms: string[], searchMode: 'or' | 'and' | 'exact'): boolean => {
+const matchesSearchTerms = (text: string | string[] | null | undefined, searchTerms: string[], searchMode: 'or' | 'and' | 'exact'): boolean => {
+  // A list field (the ICD-10 morbidity terms) is searched as its values joined.
+  if (Array.isArray(text)) text = text.join('; ');
   if (!text || searchTerms.length === 0) return false;
   const textNorm = normalizeText(String(text).toLowerCase());
   
@@ -93,6 +95,7 @@ const SearchResultsTable = React.memo(({cohortsData, searchTerms, searchMode, se
       'study_design': 'Study Design',
       'study_objective': 'Study Objective',
       'morbidity': 'Morbidity',
+      'morbidity_icd10_terms': 'Morbidity (ICD-10)',
       'study_participants': 'Study Participants',
       'study_population': 'Study Population',
       'population_location': 'Population Location',
@@ -568,6 +571,7 @@ const CohortSearchResults = ({ cohortId, cohortData, searchTerms, searchMode }: 
     { field: 'study_design', label: 'Study Design' },
     { field: 'study_objective', label: 'Study Objective' },
     { field: 'morbidity', label: 'Morbidity' },
+    { field: 'morbidity_icd10_terms', label: 'Morbidity (ICD-10)' },
     { field: 'study_participants', label: 'Study Participants' },
     { field: 'study_population', label: 'Study Population' },
     { field: 'population_location', label: 'Population Location' },
@@ -1263,7 +1267,7 @@ export default function CohortsList() {
   // - When searchScope='all': filter by either cohort metadata OR variable matches
   const filteredCohorts = useMemo(() => {
     const searchableCohortFields = [
-      'cohort_id', 'institution', 'study_type', 'study_design', 'study_objective', 'morbidity',
+      'cohort_id', 'institution', 'study_type', 'study_design', 'study_objective', 'morbidity', 'morbidity_icd10_terms',
       'study_participants', 'study_population', 'administrator', 'population_location',
       'primary_outcome_spec', 'secondary_outcome_spec',
       'interventions', 'comparator', 'race_ethnicity', 'part_of_study'
@@ -1971,6 +1975,20 @@ export default function CohortsList() {
                     </p>
                   </div>
                 )}
+                {/* ICD-10 morbidity terms (with their codes when they pair up) */}
+                {(cohortData.morbidity_icd10_terms || []).length > 0 && (
+                  <div className="mb-4 p-3 bg-base-200 rounded-lg">
+                    <h3 className="font-bold mb-2">Morbidity (ICD-10):</h3>
+                    <p>
+                      <HighlightedText
+                        text={(cohortData.morbidity_icd10_terms || []).map((term, i) => {
+                          const codes = cohortData.morbidity_icd10_codes || [];
+                          return codes.length === (cohortData.morbidity_icd10_terms || []).length ? `${term} (${codes[i]})` : term;
+                        }).join('; ')}
+                        searchTerms={searchTerms} searchMode={searchMode} />
+                    </p>
+                  </div>
+                )}
                 {/* Display outcome specifications section */}
                 {(cohortData.primary_outcome_spec || cohortData.secondary_outcome_spec) && (
                   <div className="mb-4 p-3 bg-base-200 rounded-lg">
@@ -2164,15 +2182,6 @@ export default function CohortsList() {
                       { label: 'Dataset Format', value: (cohortData as any).dataset_format },
                       { label: 'Coding System', value: (cohortData as any).coding_system },
                       { label: 'Available Data Types', value: cohortData.available_data_types },
-                      {
-                        label: 'Morbidity (ICD-10)',
-                        value: (cohortData.morbidity_icd10_terms || []).length > 0
-                          ? (cohortData.morbidity_icd10_terms || []).map((term, i) => {
-                              const codes = cohortData.morbidity_icd10_codes || [];
-                              return codes.length === (cohortData.morbidity_icd10_terms || []).length ? `${term} (${codes[i]})` : term;
-                            }).join('; ')
-                          : ((cohortData.morbidity_icd10_codes || []).join('; ') || null)
-                      },
                       { label: 'Anonymisation/Pseudonymization Technique', value: (cohortData as any).anonymisation_technique },
                       // Clinical context
                       { label: 'Interventions', value: cohortData.interventions },
