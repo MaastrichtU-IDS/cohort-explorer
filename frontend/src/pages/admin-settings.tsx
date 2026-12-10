@@ -2,7 +2,7 @@
 
 import React, {useEffect, useState} from 'react';
 import Link from 'next/link';
-import {Settings, Shield, AlertTriangle, ArrowRight, Database, Search, Upload} from 'react-feather';
+import {Settings, Shield, AlertTriangle, ArrowRight, Database, Search, Upload, RefreshCw} from 'react-feather';
 import {SparklesIcon} from '@/components/Icons';
 import {useCohorts} from '@/components/CohortsContext';
 import {apiUrl} from '@/utils';
@@ -241,6 +241,8 @@ ORDER BY DESC(?triples)`;
       )}
 
       <CohortsSheetCard />
+
+      <RebuildEverythingCard />
 
       <div className="card bg-base-200 shadow-md mt-6">
         <div className="card-body">
@@ -748,6 +750,188 @@ function CohortsSheetCard() {
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+// Rebuild everything the explorer and the mapping derive from the files on the
+// server (POST /mapping-maintenance/rebuild-everything-from-source-files):
+// studies graph, cohort graphs, vector index, explore cache. It runs in the
+// background; the progress window reads the status every few seconds.
+const REBUILD_URL = `${apiUrl}/mapping-maintenance/rebuild-everything-from-source-files`;
+const REBUILD_STEPS: [string, string][] = [
+  ['studies_graph', 'Studies graph (from the cohorts spreadsheet)'],
+  ['cohort_graphs', 'Cohort graphs (from the data dictionaries)'],
+  ['vector_index', 'Vector index (embeddings of the data dictionaries)'],
+  ['cohort_cache', 'Explore page cache'],
+];
+
+type RebuildStep = {status?: string; started?: string; finished?: string; duration_seconds?: number;
+                    error?: string | null; detail?: any};
+type RebuildRun = {started?: string; finished?: string; duration_seconds?: number; error?: string | null;
+                   completed?: boolean; steps?: Record<string, RebuildStep>};
+type RebuildStatus = RebuildRun & {running?: boolean; last_run?: RebuildRun; last_complete_run?: RebuildRun;
+                                   cohort_graphs_progress?: {done: number; failed: number; total: number}};
+
+const fmtDateTime = (iso?: string | null) => {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return iso;
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${p(d.getDate())}.${p(d.getMonth() + 1)}.${d.getFullYear()} ${p(d.getHours())}:${p(d.getMinutes())}`;
+};
+const fmtDuration = (seconds?: number | null) => {
+  if (seconds === undefined || seconds === null) return '';
+  const h = Math.floor(seconds / 3600), m = Math.floor((seconds % 3600) / 60), s = Math.round(seconds % 60);
+  return h ? `${h} h ${m} min` : m ? `${m} min ${s} s` : `${s} s`;
+};
+
+function RebuildEverythingCard() {
+  const [status, setStatus] = useState<RebuildStatus | null>(null);
+  const [open, setOpen] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [now, setNow] = useState(Date.now());
+
+  const load = () =>
+    fetch(`${REBUILD_URL}/status`, {credentials: 'include'})
+      .then(res => (res.ok ? res.json() : null))
+      .then(data => { if (data) setStatus(data); })
+      .catch(() => {});
+  useEffect(() => { load(); }, []);
+  // Poll while the window is open or a rebuild runs (and tick the clock for the elapsed time).
+  const polling = open || !!status?.running;
+  useEffect(() => {
+    if (!polling) return;
+    load();
+    const poll = setInterval(load, 3000);
+    const tick = setInterval(() => setNow(Date.now()), 1000);
+    return () => { clearInterval(poll); clearInterval(tick); };
+  }, [polling]);
+
+  const start = async () => {
+    if (!window.confirm('Rebuild everything from the source files? This empties and republishes the studies graph '
+        + 'and every cohort graph, rebuilds the vector index and reloads the explore cache. It takes a while; '
+        + 'mappings may fail or be incomplete meanwhile.')) return;
+    setStarting(true);
+    setError(null);
+    try {
+      const res = await fetch(REBUILD_URL, {method: 'POST', credentials: 'include'});
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError((typeof data.detail === 'string' && data.detail) || `Could not start (HTTP ${res.status})`);
+        if (res.status !== 409) return;
+      }
+      setOpen(true);
+    } catch (e: any) {
+      setError(e.message || 'Could not start the rebuild');
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  const running = !!status?.running;
+  const last = status?.last_run;
+  const lastComplete = status?.last_complete_run;
+  const runLine = (run: RebuildRun) => (
+    <>{fmtDateTime(run.started)}, took {fmtDuration(run.duration_seconds)}
+      {run.completed ? ', every step succeeded' : <span className="text-error">, {run.error || 'did not complete'}</span>}</>
+  );
+
+  const stepBadge = (st?: RebuildStep) => {
+    const s = st?.status || 'pending';
+    const cls = s === 'done' ? 'badge-success' : s === 'failed' ? 'badge-error' : s === 'running' ? 'badge-info'
+      : 'badge-ghost';
+    return <span className={`badge badge-sm ${cls}`}>{s === 'running' ? 'running…' : s}</span>;
+  };
+  const stepDetail = (name: string, st?: RebuildStep) => {
+    if (!st) return null;
+    if (st.status === 'running') {
+      const elapsed = st.started ? (now - new Date(st.started).getTime()) / 1000 : null;
+      const pr = name === 'cohort_graphs' ? status?.cohort_graphs_progress : undefined;
+      return <>{pr && <>{pr.done + pr.failed} of {pr.total} cohorts{pr.failed ? ` (${pr.failed} failed)` : ''} · </>}
+               {elapsed !== null && elapsed >= 0 ? `${fmtDuration(elapsed)} so far` : ''}</>;
+    }
+    const parts: string[] = [];
+    if (st.duration_seconds !== undefined) parts.push(fmtDuration(st.duration_seconds));
+    if (name === 'cohort_graphs' && st.detail?.done) parts.push(`${st.detail.done.length} cohorts`);
+    if (name === 'vector_index' && st.detail?.points !== undefined) parts.push(`${st.detail.points} points`);
+    return <>{parts.join(' · ')}{st.error && <span className="text-error block break-words">{st.error}</span>}</>;
+  };
+
+  return (
+    <div className="card bg-base-200 shadow-md mt-6">
+      <div className="card-body">
+        <h2 className="card-title text-lg flex items-center gap-2">
+          <RefreshCw size={18} /> Rebuild everything from source files
+        </h2>
+        <p className="text-sm text-base-content/70 mb-2">
+          Rebuilds, in order, the studies graph from the cohorts spreadsheet, every cohort graph and the vector index
+          from the current data dictionaries, and the explore page cache. Use it after a vocabulary or graph-model
+          change, or when the stores have drifted from the files.
+        </p>
+        <div className="flex flex-wrap items-center gap-3">
+          <button className="btn btn-primary btn-sm" onClick={start} disabled={starting || running}>
+            {starting ? <span className="loading loading-spinner loading-sm"></span> : <RefreshCw size={14} />}
+            Rebuild everything
+          </button>
+          {running && (
+            <button className="btn btn-sm btn-outline" onClick={() => setOpen(true)}>
+              <span className="loading loading-spinner loading-xs"></span> Running, show progress
+            </button>
+          )}
+          {!running && status?.started && (
+            <button className="btn btn-sm btn-ghost" onClick={() => setOpen(true)}>Details of the last run</button>
+          )}
+        </div>
+        {error && <p className="text-sm text-error mt-2">{error}</p>}
+        <div className="text-xs text-base-content/60 mt-2 space-y-0.5">
+          {last ? <p>Last run: {runLine(last)}.</p>
+                : !running && <p>No rebuild recorded yet.</p>}
+          {lastComplete && lastComplete.started !== last?.started && <p>Last complete run: {runLine(lastComplete)}.</p>}
+        </div>
+      </div>
+
+      {open && (
+        <div className="modal modal-open" onClick={() => setOpen(false)}>
+          <div className="modal-box max-w-xl" onClick={e => e.stopPropagation()}>
+            <h3 className="font-bold text-lg mb-1">Rebuild everything</h3>
+            <p className="text-sm text-base-content/70 mb-4">
+              {running
+                ? <>Started {fmtDateTime(status?.started)} · {status?.started
+                    ? fmtDuration(Math.max(0, (now - new Date(status.started).getTime()) / 1000)) : ''} so far.
+                    It keeps running if you close this window.</>
+                : status?.finished
+                  ? <>Finished {fmtDateTime(status.finished)}, took {fmtDuration(status.duration_seconds)}
+                      {status.completed ? '; every step succeeded.' : <span className="text-error">; {status.error || 'did not complete'}.</span>}</>
+                  : 'Starting…'}
+            </p>
+            <ul className="space-y-3">
+              {REBUILD_STEPS.map(([name, label], i) => {
+                const st = status?.steps?.[name];
+                return (
+                  <li key={name} className="flex items-start gap-3">
+                    <span className="text-sm opacity-50 w-4 shrink-0">{i + 1}.</span>
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm">{label}</span>
+                        {stepBadge(st)}
+                      </div>
+                      <div className="text-xs text-base-content/60">{stepDetail(name, st)}</div>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+            {last && last.started !== status?.started && (
+              <p className="text-xs text-base-content/60 mt-4">Previous run: {runLine(last)}.</p>
+            )}
+            <div className="modal-action">
+              <button className="btn btn-sm" onClick={() => setOpen(false)}>Close</button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

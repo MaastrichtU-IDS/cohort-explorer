@@ -25,7 +25,7 @@ Endpoints (admin)
   POST /api/mapping-maintenance/vector-index            rebuild the Qdrant collection
   GET  /api/mapping-maintenance/vector-index/status     build time, points, errors
   POST /api/mapping-maintenance/archive-old-dictionaries[?dry_run=true]
-  POST /api/mapping-maintenance/rebuild-everything-from-source-files[?vector_index=false]
+  POST /api/mapping-maintenance/rebuild-everything-from-source-files
                                                         the whole reset, in order: studies graph
                                                         from the spreadsheet, every cohort graph,
                                                         the vector index, the cohort cache
@@ -433,7 +433,7 @@ def _full_rebuild_step(name: str, **fields: Any) -> None:
         _write_state(FULL_REBUILD_STATE, state)
 
 
-def rebuild_everything_from_source_files(include_vector_index: bool = True) -> dict[str, Any]:
+def rebuild_everything_from_source_files() -> dict[str, Any]:
     from src.cohort_cache import initialize_cache_from_excel
     from src.upload import (
         COHORTS_METADATA_FILEPATH, ICARE, STUDIES_METADATA_GRAPH, cohorts_metadata_file_to_graph,
@@ -441,8 +441,7 @@ def rebuild_everything_from_source_files(include_vector_index: bool = True) -> d
     )
 
     t0 = time.time()
-    steps = {name: {"status": "skipped" if (name == "vector_index" and not include_vector_index) else "pending"}
-             for name in FULL_REBUILD_STEPS}
+    steps = {name: {"status": "pending"} for name in FULL_REBUILD_STEPS}
     _update_state(FULL_REBUILD_STATE, running=True, started=datetime.now().isoformat(), finished=None,
                   error=None, steps=steps)
 
@@ -497,21 +496,28 @@ def rebuild_everything_from_source_files(include_vector_index: bool = True) -> d
     # cache run: they come from the files, and the other graphs are fine).
     ok = run("studies_graph", studies_graph)
     graphs_ok = run("cohort_graphs", cohort_graphs) if ok else False
-    if ok and include_vector_index:
+    if ok:
         run("vector_index", vector_index)
     if ok:
         run("cohort_cache", cohort_cache)
     final = _read_state(FULL_REBUILD_STATE)
     failed = [n for n, st in (final.get("steps") or {}).items() if st.get("status") == "failed"]
-    return _update_state(FULL_REBUILD_STATE, running=False, finished=datetime.now().isoformat(),
-                         duration_seconds=round(time.time() - t0),
-                         error=(f"failed step(s): {', '.join(failed)}" if failed else None),
-                         completed=(ok and graphs_ok and not failed))
+    summary = {"started": final.get("started"), "finished": datetime.now().isoformat(),
+               "duration_seconds": round(time.time() - t0),
+               "error": (f"failed step(s): {', '.join(failed)}" if failed else None),
+               "completed": (ok and graphs_ok and not failed)}
+    # last_run outlives the next start (which resets only the current-run
+    # fields), so the admin page can show the previous run while one is going;
+    # last_complete_run is the latest run in which every step succeeded.
+    last = {**summary, "steps": final.get("steps") or {}}
+    extra = {"last_run": last}
+    if summary["completed"]:
+        extra["last_complete_run"] = last
+    return _update_state(FULL_REBUILD_STATE, running=False, **summary, **extra)
 
 
 @router.post("/mapping-maintenance/rebuild-everything-from-source-files")
-async def start_full_rebuild(background: BackgroundTasks, vector_index: bool = True,
-                             user: Any = Depends(get_current_user)):
+async def start_full_rebuild(background: BackgroundTasks, user: Any = Depends(get_current_user)):
     """Rebuild every derived store from the files on the server (see the
     section comment above). Runs in the background; poll the status endpoint."""
     _require_admin(user)
@@ -522,11 +528,18 @@ async def start_full_rebuild(background: BackgroundTasks, vector_index: bool = T
     _update_state(FULL_REBUILD_STATE, running=True, started=datetime.now().isoformat(), finished=None,
                   error=None, completed=None,
                   steps={n: {"status": "pending"} for n in FULL_REBUILD_STEPS})
-    background.add_task(rebuild_everything_from_source_files, vector_index)
-    return {"started": True, "steps": list(FULL_REBUILD_STEPS), "vector_index": vector_index,
-            "cohorts": _cohort_folders()}
+    background.add_task(rebuild_everything_from_source_files)
+    return {"started": True, "steps": list(FULL_REBUILD_STEPS), "cohorts": _cohort_folders()}
 
 
 @router.get("/mapping-maintenance/rebuild-everything-from-source-files/status")
 async def full_rebuild_status(user: Any = Depends(get_current_user)):
-    return _read_state(FULL_REBUILD_STATE)
+    state = _read_state(FULL_REBUILD_STATE)
+    # While the cohort graphs are rebuilt, how far that step has got (the graph
+    # job's own state, which it updates after each cohort).
+    if ((state.get("steps") or {}).get("cohort_graphs") or {}).get("status") == "running":
+        job = _read_state("graphs_job")
+        done, failed, pending = job.get("done") or [], job.get("failed") or {}, job.get("pending") or []
+        state["cohort_graphs_progress"] = {"done": len(done), "failed": len(failed),
+                                           "total": len(done) + len(failed) + len(pending)}
+    return state
