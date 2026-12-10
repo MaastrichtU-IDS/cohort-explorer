@@ -467,6 +467,9 @@ async def generate_mapping(
                     user=user.get("email", "unknown")):
         from CohortVarLinker.src import llm_decisions
         llm_decisions.set_context(requested_by=user.get("email"))
+        # Another worker may have rebuilt the vector index since this one last used it.
+        from src.mapping_maintenance import sync_vector_index_caches
+        sync_vector_index_caches()
         cache_info = generate_mapping_csv(source_study, target_studies)
 
     if not cache_info.get("source_variables"):
@@ -561,6 +564,8 @@ async def recompute_mapping_pair(
                  ctx={"source": source_study, "target": target_study,
                       "user": user.get("email")})
         started = time.time()
+        from src.mapping_maintenance import sync_vector_index_caches
+        sync_vector_index_caches()
         cache_info = generate_mapping_csv(source_study, [[target_study, False]],
                                           force_targets=[target_study])
 

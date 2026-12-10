@@ -217,6 +217,33 @@ def vector_index_built_at() -> Optional[float]:
     return _read_state("vector_index").get("built_at")
 
 
+# The index code keeps, in each worker's memory, what it has read from Qdrant
+# (whether a collection has the parts layout, and each study's part vectors).
+# A rebuild runs in one worker and clears that memory there only; the backend
+# runs several workers. Each worker therefore compares the rebuild time on
+# disk with the one it last saw before it searches the index, and drops its
+# copy when another worker has rebuilt it since.
+_seen_vector_index: dict[str, Any] = {"built_at": None, "known": False}
+
+
+def sync_vector_index_caches() -> bool:
+    """Drop this worker's in-memory copy of the vector index if the index was
+    rebuilt since this worker last looked. True when it was dropped."""
+    built_at = vector_index_built_at()
+    first = not _seen_vector_index["known"]
+    changed = built_at != _seen_vector_index["built_at"]
+    _seen_vector_index.update(built_at=built_at, known=True)
+    if first or not changed:
+        return False  # a worker that has not searched yet holds nothing stale
+    from CohortVarLinker.src import vector_db
+    for name in ("_has_parts_cache", "_parts_pool_cache"):
+        cache = getattr(vector_db, name, None)
+        if isinstance(cache, dict):
+            cache.clear()
+    logger.info("[mapping_maintenance] vector index was rebuilt by another worker: in-memory copy dropped")
+    return True
+
+
 def vector_index_collection() -> str:
     from CohortVarLinker.naming import DEFAULT_EMBED_MODEL, DEFAULT_EMBEDDING_MODE
     return f"studies_metadata_{DEFAULT_EMBED_MODEL}_{DEFAULT_EMBEDDING_MODE}"
