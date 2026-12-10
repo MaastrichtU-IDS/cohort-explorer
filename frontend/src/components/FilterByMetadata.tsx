@@ -35,8 +35,8 @@ const FilterByMetadata = ({label, options, onFiltersChange, metadata_id, searchR
   };
 
   return (
-    <div className="mb-3 w-full space-y-1">
-      <h3 className="text-sm font-bold">{label}</h3>
+    <div className="w-full space-y-1">
+      <FilterSectionHeader label={label} onClear={() => onFiltersChange(new Set())} />
       {options.map((option: any, index: number) => (
         <div key={index} className={`form-control text-left ${index > 0 && index % 2 === 0 ? 'mt-3' : ''}`}>
           <label className="label cursor-pointer p-0">
@@ -55,5 +55,23 @@ const FilterByMetadata = ({label, options, onFiltersChange, metadata_id, searchR
     </div>
   );
 };
+
+// A filter section's title with a small "clear" next to it.
+export const FilterSectionHeader = ({label, onClear}: {label: string; onClear: () => void}) => (
+  <div className="flex items-baseline gap-2">
+    <h3 className="text-sm font-bold">{label}</h3>
+    <button type="button" onClick={onClear}
+            className="text-[10px] text-red-400 hover:text-red-600 hover:underline">
+      clear
+    </button>
+  </div>
+);
+
+// The space between two filter sections: five lines, with a short rule on the second.
+export const FilterSeparator = () => (
+  <div aria-hidden="true" className="w-full" style={{ height: '6.25rem' }}>
+    <hr className="w-10 mx-auto border-0 border-t border-base-content/20" style={{ marginTop: '1.875rem' }} />
+  </div>
+);
 
 export default FilterByMetadata;

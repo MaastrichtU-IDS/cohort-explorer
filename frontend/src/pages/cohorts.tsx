@@ -3,7 +3,8 @@
 import React, {useState, useMemo, useEffect, useCallback} from 'react';
 import {useRouter} from 'next/router';
 import {useCohorts} from '@/components/CohortsContext';
-import FilterByMetadata from '@/components/FilterByMetadata';
+import FilterByMetadata, { FilterSectionHeader, FilterSeparator } from '@/components/FilterByMetadata';
+import Icd10FilterTree, { buildIcd10Tree, cohortMatchesIcd10 } from '@/components/Icd10FilterTree';
 import {Cohort} from '@/types';
 import VariablesList from '@/components/VariablesList';
 import SemanticMatchesModal from '@/components/SemanticMatchesModal';
@@ -899,7 +900,8 @@ export default function CohortsList() {
   const [selectedStudyTypes, setSelectedStudyTypes] = useState(new Set());
   const [selectedInstitutes, setSelectedInstitutes] = useState(new Set());
   // ICD-10 morbidity terms ticked in the sidebar: a study passes when it has any of them.
-  const [selectedIcd10Terms, setSelectedIcd10Terms] = useState(new Set());
+  // Keys of the ICD-10 filter tree (chapters, codes, codeless terms; see Icd10FilterTree).
+  const [selectedIcd10Terms, setSelectedIcd10Terms] = useState<Set<string>>(new Set());
   // State to track which cohorts are expanded
   const [expandedCohorts, setExpandedCohorts] = useState<{[key: string]: boolean}>({});
   // State for per-cohort search queries
@@ -1265,6 +1267,8 @@ export default function CohortsList() {
   // - When searchScope='cohorts': filter by cohort metadata only
   // - When searchScope='variables': filter by variable matches only
   // - When searchScope='all': filter by either cohort metadata OR variable matches
+  const icd10Tree = useMemo(() => buildIcd10Tree(Object.values(cohortsData || {})), [cohortsData]);
+
   const filteredCohorts = useMemo(() => {
     const searchableCohortFields = [
       'cohort_id', 'institution', 'study_type', 'study_design', 'study_objective', 'morbidity', 'morbidity_icd10_terms',
@@ -1307,8 +1311,7 @@ export default function CohortsList() {
         // study_type ("Study Type" column).
         if (selectedStudyTypes.size > 0 && !selectedStudyTypes.has((value as any).study_design)) return false;
         if (selectedInstitutes.size > 0 && !selectedInstitutes.has(value.institution)) return false;
-        if (selectedIcd10Terms.size > 0
-            && !(value.morbidity_icd10_terms || []).some(term => selectedIcd10Terms.has(term))) return false;
+        if (selectedIcd10Terms.size > 0 && !cohortMatchesIcd10(value, selectedIcd10Terms, icd10Tree)) return false;
         
         // No search terms - show all cohorts
         if (searchTerms.length === 0) return true;
@@ -1323,7 +1326,7 @@ export default function CohortsList() {
         }
       })
       .map(([, cohortData]) => cohortData);
-  }, [selectedStudyTypes, selectedInstitutes, selectedIcd10Terms, cohortsData, searchScope, searchTerms, searchMode]);
+  }, [selectedStudyTypes, selectedInstitutes, selectedIcd10Terms, icd10Tree, cohortsData, searchScope, searchTerms, searchMode]);
   // NOTE: Filters work on ALL variables in the cohort, not just the search-matched ones.
 
   // Function to toggle between cache and SPARQL modes
@@ -1358,22 +1361,22 @@ export default function CohortsList() {
           selectedValues={selectedStudyTypes}
           onFiltersChange={(optionsSelected: any) => setSelectedStudyTypes(optionsSelected)}
         />
-        {/* ICD-10 morbidity terms of the cohorts spreadsheet; shown once any study has some. */}
-        {(() => {
-          const terms = Array.from(new Set(
-            Object.values(cohortsData).flatMap((cohort: any) => cohort.morbidity_icd10_terms || [])
-          )).sort((a: any, b: any) => String(a).localeCompare(String(b)));
-          return terms.length > 0 ? (
-            <FilterByMetadata
-              label="Filter by morbidity (ICD-10)"
-              metadata_id="morbidity_icd10_terms"
-              options={terms}
-              searchResults={filteredCohorts}
-              selectedValues={selectedIcd10Terms}
-              onFiltersChange={(optionsSelected: any) => setSelectedIcd10Terms(optionsSelected)}
-            />
-          ) : null;
-        })()}
+        {/* ICD-10 morbidities of the cohorts spreadsheet as a tree by code; shown once any study has some. */}
+        {icd10Tree.roots.length > 0 && (
+          <>
+            <FilterSeparator />
+            <div className="w-full space-y-1">
+              <FilterSectionHeader label="Filter by morbidity (ICD-10)" onClear={() => setSelectedIcd10Terms(new Set())} />
+              <Icd10FilterTree
+                tree={icd10Tree}
+                searchResults={filteredCohorts}
+                selectedValues={selectedIcd10Terms}
+                onFiltersChange={(selected) => setSelectedIcd10Terms(selected)}
+              />
+            </div>
+          </>
+        )}
+        <FilterSeparator />
         <FilterByMetadata
           label="Filter by providers"
           metadata_id="institution"
@@ -1698,18 +1701,6 @@ export default function CohortsList() {
                       shuffled sample available
                     </span>
                   )}
-                  {/* ICD-10 morbidity terms, one tag each; the code shows on hover. */}
-                  {(cohortData.morbidity_icd10_terms || []).map((term, i) => {
-                    const codes = cohortData.morbidity_icd10_codes || [];
-                    const paired = codes.length === (cohortData.morbidity_icd10_terms || []).length;
-                    return (
-                      <span key={`icd10-${i}`} className="badge mx-1"
-                            style={{ backgroundColor: '#fef3c7', color: '#92400e', border: '1px solid #fde68a' }}
-                            title={paired ? `ICD-10 ${codes[i]}` : 'ICD-10 morbidity'}>
-                        {term}
-                      </span>
-                    );
-                  })}
                   {/* Removed start date - end date tag as it's shown in the More Details section */}
                   {/* Removed contact email tags as they're shown in the More Details section */}
                 </div>
