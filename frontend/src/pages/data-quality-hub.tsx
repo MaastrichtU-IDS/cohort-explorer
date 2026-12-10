@@ -10,7 +10,7 @@
 
 import React, {useState} from 'react';
 import Link from 'next/link';
-import {Activity, AlertTriangle, Calendar, CheckSquare, Download, GitMerge, Grid, Layers, Play, Shield} from 'react-feather';
+import {Activity, AlertTriangle, Archive, Calendar, CheckSquare, Download, GitMerge, Grid, Layers, Play, Shield} from 'react-feather';
 import {apiUrl} from '@/utils';
 import AdminOnly from '@/components/AdminOnly';
 
@@ -78,6 +78,13 @@ const SECTIONS: Section[] = [
         icon: <Activity size={18} />,
         description:
           'Every cross-study mapping run with who asked for it, the cohorts involved and how it ended.',
+      },
+      {
+        title: 'Manage mapping cache',
+        href: '/mapping-cache',
+        icon: <Archive size={18} />,
+        description:
+          'Every cached mapping pair with its current file and the previous versions it replaced, and an upload to replace a pair\'s file by hand after comparing the counts of both.',
       },
       {
         title: 'LLM mapping decisions',

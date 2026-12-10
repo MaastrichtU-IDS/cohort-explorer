@@ -260,9 +260,12 @@ def _is_stale(source_study: str, target: str, cache_mtime: float,
 #       invalidated (src/mapping_maintenance.invalidate_stale_mapping_caches)
 #   replaced_due_to_user_request   - a user forced the recompute (force /
 #       force_targets, e.g. the Re-compute button of the mapping page)
+#   replaced_due_to_manual_upload  - an admin uploaded another file for the pair
+#       (src/mapping_cache_admin.py, the Manage mapping cache page)
 REPLACED_SUBFOLDERS = {
     "new_dictionary": "replaced_due_to_new_dictionary",
     "user_request": "replaced_due_to_user_request",
+    "manual_upload": "replaced_due_to_manual_upload",
 }
 
 

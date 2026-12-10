@@ -25,6 +25,7 @@ from src.data_quality import router as data_quality_router
 from src.explore import router as explore_router
 from src.mapping import router as mapping_router
 from src.mapping_maintenance import router as mapping_maintenance_router
+from src.mapping_cache_admin import router as mapping_cache_admin_router
 from src.metadata_clustering import router as metadata_clustering_router
 from src.llm_decisions_api import router as llm_decisions_router
 from src.upload import init_triplestore
@@ -109,6 +110,7 @@ app.include_router(code_explain_router, tags=["chat"])
 app.include_router(code_explain_room_router, tags=["chat"])
 app.include_router(nocode_router, tags=["nocode"])
 app.include_router(mapping_maintenance_router, prefix="/api", tags=["mapping"])
+app.include_router(mapping_cache_admin_router, prefix="/api", tags=["admin"])
 app.include_router(metadata_clustering_router, prefix="/api", tags=["metadata-clustering"])
 app.include_router(llm_decisions_router, prefix="/api", tags=["llm-decisions"])
 
