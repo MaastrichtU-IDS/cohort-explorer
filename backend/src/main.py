@@ -74,6 +74,11 @@ async def _refresh_dcr_history_periodically() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     """Application lifespan: schedule background work on startup, then yield."""
+    try:  # maintenance jobs left "running" by a previous server process
+        from src.mapping_maintenance import reset_stale_running_states
+        reset_stale_running_states()
+    except Exception:
+        logging.getLogger(__name__).exception("could not reset stale maintenance states")
     task = asyncio.create_task(_refresh_dcr_history_periodically())
     yield
     task.cancel()

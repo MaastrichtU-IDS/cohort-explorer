@@ -834,13 +834,15 @@ function RebuildEverythingCard() {
   const last = status?.last_run;
   const lastComplete = status?.last_complete_run;
   const runLine = (run: RebuildRun) => (
-    <>{fmtDateTime(run.started)}, took {fmtDuration(run.duration_seconds)}
+    <>{fmtDateTime(run.started)}{run.duration_seconds !== undefined && run.duration_seconds !== null
+        ? <>, took {fmtDuration(run.duration_seconds)}</> : null}
       {run.completed ? ', every step succeeded' : <span className="text-error">, {run.error || 'did not complete'}</span>}</>
   );
 
   const stepBadge = (st?: RebuildStep) => {
     const s = st?.status || 'pending';
-    const cls = s === 'done' ? 'badge-success' : s === 'failed' ? 'badge-error' : s === 'running' ? 'badge-info'
+    const cls = s === 'done' ? 'badge-success' : (s === 'failed' || s === 'interrupted') ? 'badge-error'
+      : s === 'running' ? 'badge-info'
       : 'badge-ghost';
     return <span className={`badge badge-sm ${cls}`}>{s === 'running' ? 'running…' : s}</span>;
   };

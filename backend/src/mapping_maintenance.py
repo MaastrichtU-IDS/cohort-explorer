@@ -91,6 +91,62 @@ def _update_state(name: str, **fields: Any) -> dict[str, Any]:
         return state
 
 
+# A job's state file says which process runs it (pid and that process's start
+# time, so a pid reused after a restart is not taken for it). A job whose
+# process is gone was cut short by a restart or crash; at startup each worker
+# marks such jobs as interrupted, so they no longer block a new run (409).
+
+def _process_start(pid: int) -> str | None:
+    try:  # Linux: field 22 of /proc/<pid>/stat, in clock ticks since boot
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
+def _running_marker() -> dict[str, Any]:
+    pid = os.getpid()
+    return {"running": True, "owner": {"pid": pid, "start": _process_start(pid)}}
+
+
+def _owner_alive(owner: Any) -> bool:
+    if not isinstance(owner, dict) or not owner.get("pid"):
+        return False
+    pid = int(owner["pid"])
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass  # exists, owned by someone else
+    start = owner.get("start")
+    return start is None or _process_start(pid) in (None, start)
+
+
+def reset_stale_running_states() -> list[str]:
+    """Mark every maintenance job whose process is gone as interrupted; returns their names."""
+    reset = []
+    now = datetime.now().isoformat()
+    note = "interrupted: the server restarted (or the worker died) while it ran"
+    for name in ("graphs_job", "vector_index", FULL_REBUILD_STATE):
+        with _write_lock:
+            state = _read_state(name)
+            if not state.get("running") or _owner_alive(state.get("owner")):
+                continue
+            state.update(running=False, finished=now, error=note, rerun_requested=False)
+            if name == FULL_REBUILD_STATE:
+                for step in (state.get("steps") or {}).values():
+                    if step.get("status") in ("running", "pending"):
+                        step["status"] = "interrupted" if step.get("status") == "running" else "not run"
+                state["completed"] = False
+                state["last_run"] = {k: state.get(k) for k in ("started", "finished", "error", "completed", "steps")}
+            _write_state(name, state)
+            reset.append(name)
+    if reset:
+        logger.warning("[mapping_maintenance] reset stale running state(s): %s", ", ".join(reset))
+    return reset
+
+
 def _cohort_folders() -> list[str]:
     if not os.path.isdir(_COHORTS_DIR):
         return []
@@ -174,7 +230,7 @@ def publish_cohort_graph(cohort_id: str) -> int:
 
 def rebuild_all_graphs() -> dict[str, Any]:
     folders = _cohort_folders()
-    _update_state("graphs_job", running=True, started=datetime.now().isoformat(),
+    _update_state("graphs_job", **_running_marker(), started=datetime.now().isoformat(),
                   finished=None, done=[], failed={}, pending=list(folders))
     done, failed = [], {}
     for folder in folders:
@@ -199,7 +255,7 @@ async def start_graphs_rebuild(background: BackgroundTasks, user: Any = Depends(
     _require_admin(user)
     if _read_state("graphs_job").get("running"):
         raise HTTPException(status_code=409, detail="A graph rebuild is already running.")
-    _update_state("graphs_job", running=True, started=datetime.now().isoformat(), finished=None)
+    _update_state("graphs_job", **_running_marker(), started=datetime.now().isoformat(), finished=None)
     background.add_task(rebuild_all_graphs)
     return {"started": True, "cohorts": _cohort_folders()}
 
@@ -267,7 +323,7 @@ def rebuild_vector_index() -> dict[str, Any]:
 
     staging = os.path.join(settings.data_folder, "vector_index_staging")
     while True:
-        _update_state("vector_index", running=True, started=datetime.now().isoformat(),
+        _update_state("vector_index", **_running_marker(), started=datetime.now().isoformat(),
                       finished=None, rerun_requested=False, error=None)
         t0 = time.time()
         try:
@@ -313,7 +369,7 @@ def request_vector_index_rebuild(background: BackgroundTasks) -> str:
             state["rerun_requested"] = True
             _write_state("vector_index", state)
             return "queued"
-        state.update(running=True, started=datetime.now().isoformat(), finished=None)
+        state.update(**_running_marker(), started=datetime.now().isoformat(), finished=None)
         _write_state("vector_index", state)
     background.add_task(rebuild_vector_index)
     return "started"
@@ -442,7 +498,7 @@ def rebuild_everything_from_source_files() -> dict[str, Any]:
 
     t0 = time.time()
     steps = {name: {"status": "pending"} for name in FULL_REBUILD_STEPS}
-    _update_state(FULL_REBUILD_STATE, running=True, started=datetime.now().isoformat(), finished=None,
+    _update_state(FULL_REBUILD_STATE, **_running_marker(), started=datetime.now().isoformat(), finished=None,
                   error=None, steps=steps)
 
     def run(name: str, fn):
@@ -525,7 +581,7 @@ async def start_full_rebuild(background: BackgroundTasks, user: Any = Depends(ge
         raise HTTPException(status_code=409, detail="A full rebuild is already running.")
     if _read_state("graphs_job").get("running") or _read_state("vector_index").get("running"):
         raise HTTPException(status_code=409, detail="A graph or vector index rebuild is running; wait for it to finish.")
-    _update_state(FULL_REBUILD_STATE, running=True, started=datetime.now().isoformat(), finished=None,
+    _update_state(FULL_REBUILD_STATE, **_running_marker(), started=datetime.now().isoformat(), finished=None,
                   error=None, completed=None,
                   steps={n: {"status": "pending"} for n in FULL_REBUILD_STEPS})
     background.add_task(rebuild_everything_from_source_files)
