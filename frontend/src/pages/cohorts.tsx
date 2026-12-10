@@ -894,6 +894,8 @@ export default function CohortsList() {
   const useSparqlMode = router.query.mode === 'sparql';
   const [selectedStudyTypes, setSelectedStudyTypes] = useState(new Set());
   const [selectedInstitutes, setSelectedInstitutes] = useState(new Set());
+  // ICD-10 morbidity terms ticked in the sidebar: a study passes when it has any of them.
+  const [selectedIcd10Terms, setSelectedIcd10Terms] = useState(new Set());
   // State to track which cohorts are expanded
   const [expandedCohorts, setExpandedCohorts] = useState<{[key: string]: boolean}>({});
   // State for per-cohort search queries
@@ -1301,6 +1303,8 @@ export default function CohortsList() {
         // study_type ("Study Type" column).
         if (selectedStudyTypes.size > 0 && !selectedStudyTypes.has((value as any).study_design)) return false;
         if (selectedInstitutes.size > 0 && !selectedInstitutes.has(value.institution)) return false;
+        if (selectedIcd10Terms.size > 0
+            && !(value.morbidity_icd10_terms || []).some(term => selectedIcd10Terms.has(term))) return false;
         
         // No search terms - show all cohorts
         if (searchTerms.length === 0) return true;
@@ -1315,7 +1319,7 @@ export default function CohortsList() {
         }
       })
       .map(([, cohortData]) => cohortData);
-  }, [selectedStudyTypes, selectedInstitutes, cohortsData, searchScope, searchTerms, searchMode]);
+  }, [selectedStudyTypes, selectedInstitutes, selectedIcd10Terms, cohortsData, searchScope, searchTerms, searchMode]);
   // NOTE: Filters work on ALL variables in the cohort, not just the search-matched ones.
 
   // Function to toggle between cache and SPARQL modes
@@ -1350,7 +1354,22 @@ export default function CohortsList() {
           selectedValues={selectedStudyTypes}
           onFiltersChange={(optionsSelected: any) => setSelectedStudyTypes(optionsSelected)}
         />
-        {/* Filter by morbidity removed */}
+        {/* ICD-10 morbidity terms of the cohorts spreadsheet; shown once any study has some. */}
+        {(() => {
+          const terms = Array.from(new Set(
+            Object.values(cohortsData).flatMap((cohort: any) => cohort.morbidity_icd10_terms || [])
+          )).sort((a: any, b: any) => String(a).localeCompare(String(b)));
+          return terms.length > 0 ? (
+            <FilterByMetadata
+              label="Filter by morbidity (ICD-10)"
+              metadata_id="morbidity_icd10_terms"
+              options={terms}
+              searchResults={filteredCohorts}
+              selectedValues={selectedIcd10Terms}
+              onFiltersChange={(optionsSelected: any) => setSelectedIcd10Terms(optionsSelected)}
+            />
+          ) : null;
+        })()}
         <FilterByMetadata
           label="Filter by providers"
           metadata_id="institution"
@@ -1675,6 +1694,18 @@ export default function CohortsList() {
                       shuffled sample available
                     </span>
                   )}
+                  {/* ICD-10 morbidity terms, one tag each; the code shows on hover. */}
+                  {(cohortData.morbidity_icd10_terms || []).map((term, i) => {
+                    const codes = cohortData.morbidity_icd10_codes || [];
+                    const paired = codes.length === (cohortData.morbidity_icd10_terms || []).length;
+                    return (
+                      <span key={`icd10-${i}`} className="badge mx-1"
+                            style={{ backgroundColor: '#fef3c7', color: '#92400e', border: '1px solid #fde68a' }}
+                            title={paired ? `ICD-10 ${codes[i]}` : 'ICD-10 morbidity'}>
+                        {term}
+                      </span>
+                    );
+                  })}
                   {/* Removed start date - end date tag as it's shown in the More Details section */}
                   {/* Removed contact email tags as they're shown in the More Details section */}
                 </div>
@@ -2133,6 +2164,15 @@ export default function CohortsList() {
                       { label: 'Dataset Format', value: (cohortData as any).dataset_format },
                       { label: 'Coding System', value: (cohortData as any).coding_system },
                       { label: 'Available Data Types', value: cohortData.available_data_types },
+                      {
+                        label: 'Morbidity (ICD-10)',
+                        value: (cohortData.morbidity_icd10_terms || []).length > 0
+                          ? (cohortData.morbidity_icd10_terms || []).map((term, i) => {
+                              const codes = cohortData.morbidity_icd10_codes || [];
+                              return codes.length === (cohortData.morbidity_icd10_terms || []).length ? `${term} (${codes[i]})` : term;
+                            }).join('; ')
+                          : ((cohortData.morbidity_icd10_codes || []).join('; ') || null)
+                      },
                       { label: 'Anonymisation/Pseudonymization Technique', value: (cohortData as any).anonymisation_technique },
                       // Clinical context
                       { label: 'Interventions', value: cohortData.interventions },

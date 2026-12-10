@@ -324,6 +324,8 @@ def cohort_to_dict(cohort: Cohort) -> Dict[str, Any]:
         "coding_system": cohort.coding_system,
         "comparator": cohort.comparator,
         "available_data_types": cohort.available_data_types,
+        "morbidity_icd10_codes": cohort.morbidity_icd10_codes,
+        "morbidity_icd10_terms": cohort.morbidity_icd10_terms,
         "race_ethnicity": cohort.race_ethnicity,
         "enrolled_with_diabetes": cohort.enrolled_with_diabetes,
         "enrolled_with_cvd": cohort.enrolled_with_cvd,
@@ -870,6 +872,22 @@ def cohorts_user_can_edit(user_email: str) -> set:
     return out
 
 
+# The two ICD-10 morbidity columns of the cohorts spreadsheet (lower-cased headers).
+ICD10_CODE_COLUMN = "morbidity icd10 code"
+ICD10_TERM_COLUMN = "morbidity icd10 term"
+
+
+def split_semicolon_list(raw: Any) -> List[str]:
+    """The values of a ';'-separated cell, trimmed, in order, without empty
+    ones; [] for an empty cell or "Not Applicable"."""
+    if raw is None or (isinstance(raw, float) and raw != raw):
+        return []
+    text = str(raw).strip()
+    if not text or text.lower() in ("nan", "na", "n/a", "not applicable"):
+        return []
+    return [part.strip() for part in text.split(";") if part.strip()]
+
+
 _LEADING_COUNT = re.compile(r"^\s*(\d{1,3}(?:[.,\s]\d{3})+(?!\d)|\d+)")
 
 
@@ -1204,6 +1222,13 @@ def initialize_cache_from_excel(excel_filepath: str, user_email: str | None = No
         # wrapped "Data provider\nemail address" still match the expected names.
         df.columns = [" ".join(str(c).split()).lower() for c in df.columns]
         
+        # An upload without these columns is refused (upload.check_cohorts_sheet);
+        # a sheet already on disk from before they existed still loads, without them.
+        absent = [c for c in (ICD10_CODE_COLUMN, ICD10_TERM_COLUMN) if c not in df.columns]
+        if absent:
+            logging.error(f"Cohorts spreadsheet {excel_filepath} lacks the column(s) {absent}: "
+                          f"no ICD-10 morbidity tags or filter until a sheet with them is uploaded")
+
         # Clear existing cache
         clear_cache()
         
@@ -1325,6 +1350,9 @@ def initialize_cache_from_excel(excel_filepath: str, user_email: str | None = No
             cohort.dataset_format = str(row.get("dataset format", "")).strip() if pd.notna(row.get("dataset format")) else None
             cohort.coding_system = str(row.get("coding system", "")).strip() if pd.notna(row.get("coding system")) else None
             cohort.comparator = str(row.get("comparator", "")).strip() if pd.notna(row.get("comparator")) else None
+            # Dec-2026 columns: ICD-10 codes and terms of the study's morbidities.
+            cohort.morbidity_icd10_codes = split_semicolon_list(row.get(ICD10_CODE_COLUMN))
+            cohort.morbidity_icd10_terms = split_semicolon_list(row.get(ICD10_TERM_COLUMN))
             # Oct-2025 column ("data access" and "data available in dec" are not kept)
             cohort.available_data_types = str(row.get("available data types", "")).strip() if pd.notna(row.get("available data types")) else None
             cohort.race_ethnicity = str(row.get("race/ethnicity", "")).strip() if pd.notna(row.get("race/ethnicity")) else None

@@ -59,7 +59,10 @@ from src.utils import (
     retrieve_cohorts_metadata,
     run_query
 )
-from src.cohort_cache import add_cohort_to_cache, clear_cache, normalize_participants
+from src.cohort_cache import (
+    ICD10_CODE_COLUMN, ICD10_TERM_COLUMN, add_cohort_to_cache, clear_cache, normalize_participants,
+    split_semicolon_list,
+)
 from src.decentriq import create_provision_dcr, metadatadict_cols_schema1
 from src.mapping_generation.retriever import map_csv_to_standard_codes
 from src.mapping_logger import log_main, log_detail, MappingRun, PROCESS_SCM
@@ -2434,6 +2437,12 @@ def check_cohorts_sheet(filepath: str) -> dict[str, Any]:
         problems.append(f"The file could not be read as an Excel spreadsheet (.xlsx): {e}")
         return result
 
+    # Required since the Dec-2026 format: the ICD-10 codes and terms of each study's morbidities.
+    absent = [c for c in (ICD10_CODE_COLUMN, ICD10_TERM_COLUMN) if c not in df.columns]
+    if absent:
+        shown = " and ".join('"Morbidity ICD10 ' + c.rsplit(" ", 1)[1].capitalize() + '"' for c in absent)
+        problems.append(f'The "Descriptions" sheet has no {shown} column{"s" if len(absent) > 1 else ""}. '
+                        f"Both are required; each cell holds the values separated by a semicolon.")
     if "study name" not in df.columns:
         problems.append('The "Descriptions" sheet has no "Study Name" column, so no cohort can be read. '
                         f"Its columns: {', '.join(str(c) for c in df.columns)}.")
@@ -2466,6 +2475,11 @@ def check_cohorts_sheet(filepath: str) -> dict[str, Any]:
                     warnings.append(f"Row {line} ({name}): \"{col}\" holds {', '.join(repr(b) for b in bad)}, "
                                     f"which is not an email address (several addresses are separated by ;). "
                                     f"Data access in Decentriq is granted by these addresses.")
+        codes = split_semicolon_list(row.get(ICD10_CODE_COLUMN))
+        terms = split_semicolon_list(row.get(ICD10_TERM_COLUMN))
+        if len(codes) != len(terms):
+            warnings.append(f'Row {line} ({name}): "Morbidity ICD10 Code" has {len(codes)} value(s) and '
+                            f'"Morbidity ICD10 Term" has {len(terms)}; they should pair up one to one.')
         parents = str(row.get("part of study", "")).strip()
         if parents and parents.lower() != "nan":
             result.setdefault("_parents", []).append((line, name, [p.strip() for p in parents.split(";") if p.strip()]))
@@ -2830,6 +2844,11 @@ def cohorts_metadata_file_to_graph(filepath: str, problems: list[str] | None = N
             # Oct-2025 column, kept verbatim as a cohort-level literal. The sheet's "data access"
             # and "data available in dec" columns are not stored: DCR profiling is
             # tracked by the explorer itself.
+            # Dec-2026 columns, one literal per value (the explore page reads them from the cache).
+            for code in split_semicolon_list(row.get(ICD10_CODE_COLUMN)):
+                g.add((cohort_uri, CMEO_LOCAL.morbidityIcd10Code, Literal(code), metadata_graph))
+            for term in split_semicolon_list(row.get(ICD10_TERM_COLUMN)):
+                g.add((cohort_uri, CMEO_LOCAL.morbidityIcd10Term, Literal(term), metadata_graph))
             if is_valid_value(row.get("available data types", "")):
                 g.add((cohort_uri, CMEO_LOCAL.availableDataTypes, Literal(str(row["available data types"]).strip()), metadata_graph))
             if is_valid_value(row.get("study type", "")):

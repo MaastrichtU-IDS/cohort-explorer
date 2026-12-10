@@ -179,6 +179,7 @@ export const metadataGroups: GroupSpec[] = [
       f('Dataset format', c => c.dataset_format),
       f('Coding system', c => c.coding_system),
       f('Available data types', c => c.available_data_types),
+      f('Morbidity (ICD-10)', c => (c.morbidity_icd10_terms || []).join('; ')),
       f('Anonymisation', c => c.anonymisation_technique),
       f('Part of study', c => c.part_of_study)
     ]

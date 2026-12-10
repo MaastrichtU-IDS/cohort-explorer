@@ -25,6 +25,9 @@ const FilterByMetadata = ({label, options, onFiltersChange, metadata_id, searchR
         if (item === '3 categories') return catCount === 3;
         if (item === '4+ categories') return catCount >= 4;
         return false;
+      } else if (Array.isArray(variable[filterType])) {
+        // A list field (e.g. a study's ICD-10 morbidity terms): matches when it holds the option.
+        return variable[filterType].includes(item);
       } else {
         return variable[filterType] === item;
       }

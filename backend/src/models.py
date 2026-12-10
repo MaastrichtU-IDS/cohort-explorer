@@ -111,6 +111,11 @@ class Cohort:
     # columns are deliberately not stored: the explorer tracks DCR profiling
     # itself, in more detail.
     available_data_types: Optional[str] = None
+    # Dec-2026 spreadsheet columns "Morbidity ICD10 Code" and "Morbidity ICD10
+    # Term": each cell a ';'-separated list, kept in the sheet's order. The
+    # terms are the study cards' tags and a filter of the explore page.
+    morbidity_icd10_codes: list[str] = field(default_factory=list)
+    morbidity_icd10_terms: list[str] = field(default_factory=list)
     race_ethnicity: Optional[str] = None
     enrolled_with_diabetes: Optional[str] = None
     enrolled_with_cvd: Optional[str] = None

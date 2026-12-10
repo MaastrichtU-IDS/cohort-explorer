@@ -55,6 +55,9 @@ export interface Cohort {
   dataset_format?: string;
   coding_system?: string;
   available_data_types?: string;
+  // ICD-10 codes and terms of the study's morbidities, paired by position.
+  morbidity_icd10_codes?: string[];
+  morbidity_icd10_terms?: string[];
   comparator?: string;
   race_ethnicity?: string;
   enrolled_with_diabetes?: string;
