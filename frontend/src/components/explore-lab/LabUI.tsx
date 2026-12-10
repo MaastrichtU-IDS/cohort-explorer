@@ -17,7 +17,7 @@ const VERSIONS = [
   {href: '/cohorts-v2', label: 'Composer'},
   {href: '/cohorts-v3', label: 'Plate'},
   {href: '/cohorts-v4', label: 'Atlas'},
-  {href: '/cohorts-v5', label: 'Sentence'},
+  {href: '/cohorts-new', label: 'Sentence'},
 ];
 
 /** Thin bar linking the prototypes, carrying the typed request (?q=) along. */

@@ -10,7 +10,7 @@
 
 import React, {useState} from 'react';
 import Link from 'next/link';
-import {Activity, AlertTriangle, Archive, Calendar, CheckSquare, Download, GitMerge, Grid, Layers, Play, Shield} from 'react-feather';
+import {Activity, AlertTriangle, Archive, Calendar, Cloud, CheckSquare, Download, GitMerge, Grid, Layers, Play, Shield} from 'react-feather';
 import {apiUrl} from '@/utils';
 import AdminOnly from '@/components/AdminOnly';
 
@@ -105,6 +105,13 @@ const SECTIONS: Section[] = [
         icon: <Grid size={18} />,
         description:
           'Every concept threaded through every cohort, with the observation counts of the cohorts that went through variable profiling.',
+      },
+      {
+        title: 'Word clouds of the sentence search',
+        href: '/word-clouds',
+        icon: <Cloud size={18} />,
+        description:
+          'The words, phrases and concept names offered for each criterion of the explore page\'s sentence search, the ones left out as redundant, and an admin-excluded list to hide more.',
       },
     ],
   },

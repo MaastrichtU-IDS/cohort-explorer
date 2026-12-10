@@ -1,156 +1,180 @@
 'use client';
 
-// Explore prototype v5 — "Sentence".
-// The search reads as a sentence, one criterion per line:
-//   I am looking for a study focused on [ICD-10 term ▾]
-//   with medication [phrase ▾]
-//   that also measures [phrase ▾]
-//   + (add a line: condition, observation, design, size, start year, country, keyword)
-// ICD-10 terms are those of the studies; the medication / measurement /
-// condition / observation menus are word clouds of the one- and two-word phrases
-// of the variable labels of every cohort, in that OMOP domain. Lines are ANDed;
-// the values of one line are "any of" (or "all of").
-// Below, every cohort is a square card. With criteria, cards that match nothing
-// drop out, full matches come first, then partial ones, and each card lists the
-// variables or metadata that matched, with a button per variable for its
-// summary statistics (or its details when there are none). A card opens the
-// study in an overlay.
+// Explore page (new) — "Sentence", at /cohorts-new.
+// Two ways to say what you need, switched with the big button on the right:
+//   Criteria selection — a sentence, one criterion per line:
+//     I am looking for a study focused on [ICD-10 term ▾]
+//     with medication [phrase ▾]
+//     that also measures [phrase ▾]
+//     (+ adds a criterion; − removes one)
+//   Free text description — a request typed as a sentence; the phrases the
+//     browser recognises are highlighted and become criteria.
+// Matching (components/explore-lab/sentenceEval.ts): label phrases, the
+// variables' standard concepts and the OMOP hierarchy above them (backend
+// /api/concept-expansion: "beta blocker" finds metoprolol through ATC C07A), and
+// the study metadata. iCARE-AI (/api/chat/plan-search) proposes related terms
+// and runs its catalogue search; what only it found is shown as its own status
+// (✦), each AI term with the cohorts it adds and a button to drop it. A checkbox
+// turns the AI off.
+// Each criterion shows how many cohorts meet it and how many more would match
+// without it; each word-cloud item, how many cohorts would match with the other
+// criteria. Results come in bands: every criterion met, one missing (named),
+// some met. Cards show per-criterion status, the matching variables with how
+// they were found, chart thumbnails, why a criterion is missing (no dictionary,
+// not collected, maybe unmapped, not reported), and an upper bound of the
+// participants with every selected variable. Cohorts can be shortlisted (kept
+// across searches), compared side by side and sent to the data clean room.
 
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {flushSync} from 'react-dom';
 import Head from 'next/head';
-import {BarChart2, Info, Plus, Users, X} from 'react-feather';
+import Link from 'next/link';
+import {BarChart2, Columns, Edit3, Info, List, Minus, Plus, Star, Users, X} from 'react-feather';
 import {useCohorts} from '@/components/CohortsContext';
 import {Cohort, Variable} from '@/types';
 import {buildIcd10Tree, cohortIcd10Entries, cohortMatchesIcd10, Icd10Node, Icd10Tree} from '@/components/Icd10FilterTree';
-import {COUNTRIES, DESIGN_LABEL, DesignKey, compact, designOf, matchingVars, participants, termIn, yearOf} from '@/components/explore-lab/criteria';
-import {DomainKey, Phrase, PhraseHit, phraseHits, phraseVocabulary, domainKeyOf} from '@/components/explore-lab/phrases';
-import {LabSwitcher} from '@/components/explore-lab/LabUI';
-import GenderPieChart from '@/components/GenderPieChart';
-import AgeRangeWhisker from '@/components/AgeRangeWhisker';
+import {COUNTRIES, DESIGN_LABEL, DesignKey, EXAMPLE_QUERIES, ParseResult, designOf, parseQuery, participants, yearOf} from '@/components/explore-lab/criteria';
+import {DomainKey, Exclusions, NO_EXCLUSIONS, Phrase, PhraseHit, fetchExclusions, phraseVocabulary} from '@/components/explore-lab/phrases';
+import {AiResult, extraTerms, overlap, runAi} from '@/components/explore-lab/aiExpand';
+import {HierMap, fetchHierarchy} from '@/components/explore-lab/hierarchy';
+import {
+  Active, CLOUD, Ctx, LINE, Line, LineEval, LineType, META, Result, SIZE_OPTIONS, Status, YEAR_OPTIONS,
+  computeResults, countriesOf, evalLine, fmt, hierarchyTerms, isMet, isUnmapped, lineValueText, newLine, participantsBound,
+  sentenceOf, textActives, unmappedShare, valueLabel,
+} from '@/components/explore-lab/sentenceEval';
 import VariableGraphModal from '@/components/VariableGraphModal';
 import VariablesList from '@/components/VariablesList';
-import EdaDashboard from '@/components/eda/EdaDashboard';
 import {loadEdaSummaryStats, variableKind} from '@/utils/variableStats';
+import {parseAgeRange} from '@/utils/parseAgeRange';
 
-// ------------------------------------------------------------------ lines
-
-type LineType = 'icd' | 'drug' | 'measurement' | 'condition' | 'observation' | 'design' | 'size' | 'period' | 'country' | 'keyword';
-interface Line { id: string; type: LineType; values: string[]; mode: 'any' | 'all'; }
-
-const LINE: Record<LineType, {first: string; next: string; blank: string; menu: string; short: string; single?: boolean}> = {
-  icd: {first: 'focused on', next: 'focused on', blank: 'any condition', menu: 'Study focus (ICD-10)', short: 'Focus'},
-  drug: {first: 'with medication', next: 'with medication', blank: 'any medication', menu: 'Medication', short: 'Medication'},
-  measurement: {first: 'that measures', next: 'that also measures', blank: 'anything', menu: 'Measurement', short: 'Measures'},
-  condition: {first: 'that records the condition', next: 'that records the condition', blank: 'any condition', menu: 'Recorded condition (variables)', short: 'Condition'},
-  observation: {first: 'that records', next: 'that also records', blank: 'any observation', menu: 'Observation (e.g. smoking, NYHA)', short: 'Records'},
-  design: {first: 'designed as', next: 'designed as', blank: 'any design', menu: 'Study design', short: 'Design'},
-  size: {first: 'with at least', next: 'with at least', blank: 'any number of', menu: 'Number of participants', short: 'Size', single: true},
-  period: {first: 'that started in or after', next: 'that started in or after', blank: 'any year', menu: 'Study start', short: 'Start', single: true},
-  country: {first: 'based in', next: 'based in', blank: 'any country', menu: 'Country', short: 'Country'},
-  keyword: {first: 'mentioning', next: 'mentioning', blank: 'a word or phrase', menu: 'Keyword anywhere', short: 'Keyword'},
-};
-const CLOUD: Partial<Record<LineType, DomainKey>> = {drug: 'drug', measurement: 'measurement', condition: 'condition', observation: 'observation'};
-const SIZE_OPTIONS = ['100', '500', '1000', '2000', '5000', '10000', '50000'];
-const YEAR_OPTIONS = ['1990', '2000', '2005', '2010', '2015', '2018', '2020'];
-
-let lineSeq = 0;
-const newLine = (type: LineType): Line => ({id: `l${++lineSeq}`, type, values: [], mode: 'any'});
-const fmt = (n: number) => n.toLocaleString('en-GB');
 const isoToDmy = (iso?: string | null) => { if (!iso) return ''; const [y, m, d] = iso.split('-'); return y && m && d ? `${d}.${m}.${y}` : iso; };
+const SHORTLIST_KEY = 'explore-v5-shortlist';
+const STATUS_CLS: Record<Status, string> = {met: 'bg-emerald-500', ai: 'bg-violet-500', partial: 'bg-amber-400', missed: 'bg-base-300'};
+const STATUS_WORD: Record<Status, string> = {met: 'matches', ai: 'matches only through iCARE-AI', partial: 'partly', missed: 'no match'};
 
-const countriesOf = (c: Cohort): string[] => {
-  const loc = String(c.population_location || '');
-  if (!loc.trim()) return [];
-  const sp = ' ' + loc.toLowerCase().replace(/[^a-z0-9]+/g, ' ') + ' ', cp = compact(loc);
-  return COUNTRIES.filter(([, , terms]) => terms.some(t => termIn(sp, cp, t))).map(([label]) => label);
-};
-
-// Metadata searched by keyword lines and shown in the overlay.
-const META: [keyof Cohort, string][] = [
-  ['study_design', 'Study design'], ['study_type', 'Study type'], ['morbidity', 'Morbidity'], ['study_participants', 'Participants'],
-  ['study_population', 'Population'], ['population_location', 'Location'], ['study_start', 'Start'], ['study_end', 'End'],
-  ['study_ongoing', 'Ongoing'], ['age_group_inclusion', 'Age'], ['sex_inclusion', 'Sex'], ['study_objective', 'Objective'],
-  ['primary_outcome_spec', 'Primary outcome'], ['secondary_outcome_spec', 'Secondary outcome'], ['interventions', 'Interventions'],
-  ['comparator', 'Comparator'], ['health_status_inclusion', 'Inclusion: health status'], ['clinically_relevant_exposure_inclusion', 'Inclusion: exposure'],
-  ['health_status_exclusion', 'Exclusion: health status'], ['clinically_relevant_exposure_exclusion', 'Exclusion: exposure'],
-  ['data_collection_frequency', 'Data collection'], ['pi', 'PI'], ['data_provider', 'Data provider'],
-];
-
-// ------------------------------------------------------------- evaluation
-
-type Status = 'met' | 'partial' | 'missed';
-interface MetaHit { label: string; text: string; term?: string; }
-interface LineEval { status: Status; vars: PhraseHit[]; meta: MetaHit[]; }
-
-const snippet = (text: string, term: string) => {
-  const i = text.toLowerCase().indexOf(term.toLowerCase());
-  if (i < 0) return text.length > 90 ? text.slice(0, 88) + '…' : text;
-  const a = Math.max(0, i - 35), b = Math.min(text.length, i + term.length + 45);
-  return (a > 0 ? '…' : '') + text.slice(a, b) + (b < text.length ? '…' : '');
-};
-
-function evalLine(c: Cohort, line: Line, tree: Icd10Tree): LineEval {
-  const vars: PhraseHit[] = [];
-  const meta: MetaHit[] = [];
-  const hits = new Set<string>();
-  const domain = CLOUD[line.type];
-  if (domain) {
-    line.values.forEach(p => { const h = phraseHits(c, domain, p); if (h.length) { hits.add(p); h.forEach(x => { if (!vars.some(v => v.name === x.name)) vars.push(x); }); } });
-  } else if (line.type === 'icd') {
-    const entries = cohortIcd10Entries(c);
-    line.values.forEach(key => {
-      if (!cohortMatchesIcd10(c, new Set([key]), tree)) return;
-      hits.add(key);
-      entries.forEach(e => {
-        for (let k: string | null = e.key; k; k = tree.nodes.get(k)?.parent ?? null) {
-          if (k === key) { if (!meta.some(m => m.text.startsWith(e.term))) meta.push({label: 'ICD-10', text: `${e.term}${e.code ? ` (${e.code})` : ''}`}); break; }
-        }
-      });
-    });
-  } else if (line.type === 'design') {
-    const d = designOf(c);
-    if (d && line.values.includes(d)) { hits.add(d); meta.push({label: 'Study design', text: c.study_design || DESIGN_LABEL[d]}); }
-  } else if (line.type === 'size') {
-    const n = participants(c);
-    if (n !== null && n >= +line.values[0]) { hits.add(line.values[0]); meta.push({label: 'Participants', text: fmt(n)}); }
-  } else if (line.type === 'period') {
-    const y = yearOf(c.study_start);
-    if (y !== null && y >= +line.values[0]) { hits.add(line.values[0]); meta.push({label: 'Study start', text: String(c.study_start)}); }
-  } else if (line.type === 'country') {
-    const cs = countriesOf(c);
-    line.values.forEach(v => { if (cs.includes(v)) hits.add(v); });
-    if (hits.size) meta.push({label: 'Location', text: String(c.population_location)});
-  } else if (line.type === 'keyword') {
-    line.values.forEach(term => {
-      let found = false;
-      META.forEach(([f, label]) => {
-        const t = c[f];
-        if (typeof t === 'string' && t.toLowerCase().includes(term.toLowerCase())) { found = true; meta.push({label, text: snippet(t, term), term}); }
-      });
-      matchingVars(c, [term]).forEach(v => { found = true; if (!vars.some(x => x.name === v.name)) vars.push({name: v.name, label: v.label, phrase: term, visitLabel: v.visitLabel, domain: v.domain}); });
-      if (found) hits.add(term);
-    });
-  }
-  const status: Status = hits.size === 0 ? 'missed' : line.mode === 'all' && hits.size < line.values.length ? 'partial' : 'met';
-  return {status, vars, meta};
-}
-
-// ------------------------------------------------------------------ page
+interface CritCount { met: number; gain: number; aiAdds: Record<string, number>; }
 
 export default function CohortsV5() {
-  const {cohortsData, isLoading} = useCohorts();
-  const cohorts: Record<string, Cohort> = cohortsData || {};
+  const {cohortsData, isLoading, dataCleanRoom, setDataCleanRoom} = useCohorts();
+  const cohorts: Record<string, Cohort> = useMemo(() => cohortsData || {}, [cohortsData]);
   const all = useMemo(() => Object.values(cohorts), [cohorts]);
   const tree = useMemo(() => buildIcd10Tree(all), [all]);
 
+  const [mode, setMode] = useState<'criteria' | 'text'>('criteria');
   const [lines, setLines] = useState<Line[]>(() => [newLine('icd'), newLine('drug'), newLine('measurement')]);
+  const [freeText, setFreeText] = useState('');
+  const [removed, setRemoved] = useState<Set<string>>(new Set());
+  const [rejected, setRejected] = useState<Set<string>>(new Set());
+  const [keywords, setKeywords] = useState<string[]>([]);
   const [adding, setAdding] = useState(false);
-  const [showOthers, setShowOthers] = useState(false);
+  const [aiOff, setAiOff] = useState(false);
+  const [aiRes, setAiRes] = useState<{criteria: AiResult | null; text: AiResult | null}>({criteria: null, text: null});
+  const [aiState, setAiState] = useState<{busy: boolean; error?: string}>({busy: false});
+  const [hier, setHier] = useState<HierMap>({});
+  const [hierAvailable, setHierAvailable] = useState<boolean | null>(null);
+  const [exclusions, setExclusions] = useState<Exclusions>(NO_EXCLUSIONS);
+  const [showNone, setShowNone] = useState(false);
   const [overlay, setOverlay] = useState<string | null>(null);
+  const [comparing, setComparing] = useState(false);
   const [graph, setGraph] = useState<{cohortId: string; name: string} | null>(null);
   const [detail, setDetail] = useState<{cohortId: string; name: string} | null>(null);
   const [stats, setStats] = useState<Record<string, Set<string> | 'loading'>>({});
+  const [shortlist, setShortlist] = useState<string[]>([]);
+  const [shortlistLoaded, setShortlistLoaded] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const latestQ = useRef('');
+
+  useEffect(() => { fetchExclusions().then(setExclusions); }, []);
+  useEffect(() => {
+    try { setShortlist(JSON.parse(localStorage.getItem(SHORTLIST_KEY) || '[]')); } catch { /* ignore */ }
+    setShortlistLoaded(true);
+  }, []);
+  useEffect(() => { if (shortlistLoaded) localStorage.setItem(SHORTLIST_KEY, JSON.stringify(shortlist)); }, [shortlist, shortlistLoaded]);
+  useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(null), 5000); return () => clearTimeout(t); }, [toast]);
+
+  const parsed = useMemo(() => parseQuery(freeText), [freeText]);
+
+  // iCARE-AI expansion, a moment after the request stops changing.
+  const question = mode === 'text' ? freeText.trim() : sentenceOf(lines, tree);
+  useEffect(() => {
+    latestQ.current = question;
+    if (aiOff || question.length < 8 || aiRes[mode]?.question === question) return;
+    const m = mode;
+    const t = setTimeout(() => {
+      setAiState({busy: true});
+      runAi(question)
+        .then(r => { if (latestQ.current === question) { setAiRes(prev => ({...prev, [m]: r})); setAiState({busy: false}); } })
+        .catch(e => { if (latestQ.current === question) setAiState({busy: false, error: String(e?.message || e)}); });
+    }, m === 'text' ? 1400 : 700);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [question, aiOff, mode]);
+  const ai = aiOff || !question ? null : aiRes[mode];
+
+  // Criteria mode: each AI concept widens the criterion it overlaps most.
+  const lineAiAll = useMemo(() => {
+    const out: Record<string, string[]> = {};
+    if (!ai || mode !== 'criteria') return out;
+    ai.concepts.forEach(con => {
+      let best: Line | null = null, score = 0;
+      lines.forEach(l => {
+        if (!l.values.length || !(CLOUD[l.type] || l.type === 'keyword')) return;
+        const s = overlap(con, l.values.map(valueLabel));
+        if (s > score) { score = s; best = l; }
+      });
+      if (best) {
+        const b = best as Line;
+        out[b.id] = Array.from(new Set([...(out[b.id] || []), ...extraTerms(con, b.values.map(valueLabel))]));
+      }
+    });
+    return out;
+  }, [ai, lines, mode]);
+  const lineAi = useMemo(() => {
+    const out: Record<string, string[]> = {};
+    Object.entries(lineAiAll).forEach(([id, ts]) => { out[id] = ts.filter(t => !rejected.has(`${id}|${t}`)); });
+    return out;
+  }, [lineAiAll, rejected]);
+
+  // Concept hierarchy for the terms in play.
+  const hierTerms = useMemo(() => hierarchyTerms(mode, lines, parsed, lineAi, ai && mode === 'text' ? ai.concepts.flatMap(c => c.terms) : []),
+    [mode, lines, parsed, lineAi, ai]);
+  useEffect(() => {
+    if (hierAvailable === false) return;
+    const missing = hierTerms.filter(t => !(t in hier));
+    if (!missing.length) return;
+    const t = setTimeout(() => {
+      fetchHierarchy(missing)
+        .then(r => { if (r === null) setHierAvailable(false); else { setHierAvailable(true); setHier(h => ({...h, ...r})); } })
+        .catch(() => setHierAvailable(false));
+    }, 400);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hierTerms.join('|'), hierAvailable]);
+
+  const ctx: Ctx = useMemo(() => ({tree, ai, hier}), [tree, ai, hier]);
+  const actives: Active[] = useMemo(() => mode === 'criteria'
+    ? lines.filter(l => l.values.length).map(l => ({
+      id: l.id, short: LINE[l.type].short, text: lineValueText(l, tree), aiTerms: lineAi[l.id],
+      variableBased: !!CLOUD[l.type],
+      ev: (c: Cohort) => evalLine(c, l, ctx, lineAi[l.id] || []),
+    }))
+    : textActives(parsed, ctx, removed, rejected, keywords), [mode, lines, tree, lineAi, ctx, parsed, removed, rejected, keywords]);
+
+  const results = useMemo(() => computeResults(all, actives), [all, actives]);
+  const fullCount = results.filter(r => r.band === 'full').length;
+  const critCounts = useMemo(() => {
+    const per: Record<string, CritCount> = {};
+    actives.forEach(a => {
+      const othersOk = results.filter(r => actives.every(b => b.id === a.id || isMet(r.evals[b.id].status))).length;
+      const aiAdds: Record<string, number> = {};
+      (a.aiTerms || []).forEach(t => { aiAdds[t] = results.filter(r => r.evals[a.id].status === 'ai' && r.evals[a.id].vars.some(v => v.ai && v.phrase === t)).length; });
+      per[a.id] = {met: results.filter(r => isMet(r.evals[a.id].status)).length, gain: othersOk - fullCount, aiAdds};
+    });
+    return per;
+  }, [results, actives, fullCount]);
+  // Cohorts meeting every criterion but the given one (for the word-cloud counts).
+  const poolWithout = (id: string): Set<string> | null =>
+    actives.some(a => a.id !== id) ? new Set(results.filter(r => actives.every(b => b.id === id || isMet(r.evals[b.id].status))).map(r => r.c.cohort_id)) : null;
 
   // Animate the cards to their new places when the criteria change.
   const change = (fn: () => void) => {
@@ -161,116 +185,177 @@ export default function CohortsV5() {
   };
   const setLine = (l: Line) => change(() => setLines(ls => ls.map(x => (x.id === l.id ? l : x))));
   const removeLine = (id: string) => change(() => setLines(ls => ls.filter(x => x.id !== id)));
+  const reject = (activeId: string, term: string) => change(() => setRejected(s => new Set(s).add(`${activeId}|${term}`)));
+  const restoreTerms = (activeId: string) => change(() => setRejected(s => new Set(Array.from(s).filter(k => !k.startsWith(`${activeId}|`)))));
 
-  const active = lines.filter(l => l.values.length > 0);
-  const results = useMemo(() => all.map(c => {
-    const evals: Record<string, LineEval> = {};
-    let score = 0;
-    active.forEach(l => { const e = evalLine(c, l, tree); evals[l.id] = e; score += e.status === 'met' ? 1 : e.status === 'partial' ? 0.5 : 0; });
-    const met = active.filter(l => evals[l.id].status === 'met').length;
-    return {c, evals, score, met, perfect: met === active.length};
-  }).sort((a, b) => (active.length ? (Number(b.perfect) - Number(a.perfect)) || b.score - a.score : 0) || (participants(b.c) || 0) - (participants(a.c) || 0) || a.c.cohort_id.localeCompare(b.c.cohort_id)),
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  [all, tree, JSON.stringify(active)]);
-
-  const matching = active.length ? results.filter(r => r.score > 0) : results;
-  const others = active.length ? results.filter(r => r.score === 0) : [];
-  const perfectCount = active.length ? results.filter(r => r.perfect).length : 0;
-
-  // Which matched variables have summary statistics: read once per cohort with profiling.
+  // Which matched variables have summary statistics (and a chart).
   useEffect(() => {
-    if (!active.length) return;
-    matching.forEach(r => {
+    results.forEach(r => {
       const id = r.c.cohort_id;
-      const anyVars = Object.values(r.evals).some(e => e.vars.length);
-      if (!anyVars || !r.c.eda_version || stats[id]) return;
+      const needed = shortlist.includes(id) || (actives.length && r.band !== 'none' && Object.values(r.evals).some(e => e.vars.length));
+      if (!needed || !r.c.eda_version || stats[id]) return;
       setStats(s => ({...s, [id]: 'loading'}));
       loadEdaSummaryStats(id).then(m => setStats(s => ({...s, [id]: new Set(Object.keys(m))})));
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [results]);
+  }, [results, shortlist]);
 
-  const openVar = (cohortId: string, name: string) => {
-    const s = stats[cohortId];
-    if (s instanceof Set && s.has(name.toLowerCase().trim())) setGraph({cohortId, name});
-    else setDetail({cohortId, name});
+  const hasStats = (cohortId: string, name: string) => { const s = stats[cohortId]; return s instanceof Set && s.has(name.toLowerCase().trim()); };
+  const openVar = (cohortId: string, name: string) => (hasStats(cohortId, name) ? setGraph({cohortId, name}) : setDetail({cohortId, name}));
+  const togglePin = (id: string) => setShortlist(s => (s.includes(id) ? s.filter(x => x !== id) : [...s, id]));
+
+  const addShortlistToDcr = () => {
+    const dcr = {...(dataCleanRoom?.cohorts || {})};
+    let nCohorts = 0, nVars = 0;
+    const skipped: string[] = [];
+    shortlist.forEach(id => {
+      const r = results.find(x => x.c.cohort_id === id);
+      if (!r || !Object.keys(r.c.variables || {}).length) { skipped.push(id); return; }
+      const names = new Set<string>(dcr[id] || []);
+      const matched = Object.values(r.evals).flatMap(e => e.vars.map(v => v.name));
+      (matched.length ? matched : Object.keys(r.c.variables)).forEach(n => names.add(n));
+      dcr[id] = Array.from(names); nCohorts++; nVars += names.size;
+    });
+    const updated = {...dataCleanRoom, cohorts: dcr};
+    setDataCleanRoom(updated);
+    sessionStorage.setItem('dataCleanRoom', JSON.stringify(updated));
+    setToast(`Added ${nCohorts} cohort${nCohorts === 1 ? '' : 's'} (${fmt(nVars)} variables${actives.length ? ', the matching ones' : ''}) to the data clean room.${skipped.length ? ` Not added, no data dictionary: ${skipped.join(', ')}.` : ''} Open it with “Create a Data Clean Room” at the top.`);
   };
 
+  const byBand = (b: Result['band']) => results.filter(r => r.band === b);
   const overlayResult = overlay ? results.find(r => r.c.cohort_id === overlay) : null;
+  const aiAdded = actives.reduce((n, a) => n + (a.aiTerms?.length || 0), 0);
+  const cardProps = (r: Result) => ({
+    r, actives, stats: stats[r.c.cohort_id], hasStats: (name: string) => hasStats(r.c.cohort_id, name), pinned: shortlist.includes(r.c.cohort_id),
+    onPin: () => togglePin(r.c.cohort_id), onOpen: () => setOverlay(r.c.cohort_id),
+    onVar: (name: string) => openVar(r.c.cohort_id, name), onChart: (name: string) => setGraph({cohortId: r.c.cohort_id, name}),
+  });
 
   return (
     <main className="lab5 min-h-screen bg-base-200">
-      <Head><title>Explore · Sentence</title></Head>
+      <Head><title>Explore cohorts</title></Head>
 
-      <div className="flex justify-end px-6 pt-3"><LabSwitcher /></div>
+      <section className="max-w-[110rem] mx-auto px-6 pt-8 pb-6" aria-label="Search">
+        <div className="flex flex-col-reverse lg:flex-row gap-6 items-start">
+          <div className="flex-1 flex justify-center min-w-0 w-full">
+            <div className="w-fit max-w-full min-w-[min(42rem,100%)]">
+              {mode === 'criteria' ? (
+                <>
+                  <div className="lab5-sentence flex flex-col gap-1">
+                    {lines.map((l, i) => (
+                      <div key={l.id} className="flex items-start gap-4">
+                        <div className="lab5-gutter pt-1">
+                          <button type="button" className="lab5-minus" aria-label={`Remove the criterion “${i === 0 ? LINE[l.type].first : LINE[l.type].next}”`} title="Remove this criterion" onClick={() => removeLine(l.id)}>
+                            <Minus size={20} />
+                          </button>
+                        </div>
+                        <SentenceLine line={l} first={i === 0} cohorts={cohorts} tree={tree} exclusions={exclusions} onChange={setLine}
+                                      count={critCounts[l.id]} nCohorts={all.length} hasOthers={actives.some(a => a.id !== l.id)}
+                                      aiTerms={lineAi[l.id] || []} rejectedCount={(lineAiAll[l.id] || []).length - (lineAi[l.id] || []).length}
+                                      onReject={t => reject(l.id, t)} onRestore={() => restoreTerms(l.id)} pool={() => poolWithout(l.id)} />
+                      </div>
+                    ))}
+                    {lines.length === 0 && <div className="flex items-center gap-4"><div className="lab5-gutter" /><span className="opacity-60">I am looking for a study…</span></div>}
+                  </div>
+                  <div className="relative mt-3 flex items-center gap-4">
+                    <div className="lab5-gutter">
+                      <button type="button" className="lab5-plus" aria-label="Add a criterion" aria-expanded={adding} onClick={() => setAdding(!adding)}><Plus size={26} /></button>
+                    </div>
+                    <span className="text-sm opacity-60">{adding ? 'Choose the kind of criterion to add' : 'Add a criterion'}</span>
+                    {actives.length > 0 && (
+                      <button type="button" className="ml-auto text-sm link link-hover opacity-70" onClick={() => change(() => setLines(ls => ls.map(l => ({...l, values: []}))))}>Clear all criteria</button>
+                    )}
+                    {adding && (
+                      <Popover onClose={() => setAdding(false)} className="top-14 left-0 w-80">
+                        <ul className="menu menu-sm p-1">
+                          {(Object.keys(LINE) as LineType[]).map(t => (
+                            <li key={t}>
+                              <button type="button" onClick={() => { change(() => setLines(ls => [...ls, newLine(t)])); setAdding(false); }}>
+                                <span className="font-medium">{LINE[t].menu}</span>
+                                <span className="opacity-50 text-xs ml-auto">…{lines.length ? LINE[t].next : LINE[t].first}</span>
+                              </button>
+                            </li>
+                          ))}
+                        </ul>
+                      </Popover>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <FreeText text={freeText} setText={setFreeText} parsed={parsed} actives={actives} aiOff={aiOff} counts={critCounts} nCohorts={all.length}
+                          onRemove={id => change(() => setRemoved(prev => new Set(prev).add(id)))}
+                          onRestore={() => setRemoved(new Set())} removedCount={removed.size}
+                          onKeyword={w => change(() => setKeywords(k => (k.includes(w) ? k : [...k, w])))}
+                          onReject={reject} />
+              )}
 
-      {/* The sentence */}
-      <section className="max-w-5xl mx-auto px-6 pt-4 pb-8 flex justify-center" aria-label="Search criteria">
-       <div className="w-fit max-w-full min-w-[min(36rem,100%)]">
-        <div className="lab5-sentence">
-          {lines.map((l, i) => (
-            <SentenceLine key={l.id} line={l} first={i === 0} cohorts={cohorts} tree={tree}
-                          onChange={setLine} onRemove={() => removeLine(l.id)} />
-          ))}
-          {lines.length === 0 && <div className="lab5-line"><span className="opacity-70">I am looking for a study…</span></div>}
+              <div className="mt-5 flex flex-wrap items-center gap-x-5 gap-y-1 text-sm">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input type="checkbox" className="checkbox checkbox-sm" checked={aiOff} onChange={e => setAiOff(e.target.checked)} />
+                  Turn off AI query expansion
+                </label>
+                {!aiOff && (
+                  <span className="opacity-70" aria-live="polite">
+                    {aiState.busy ? '✦ iCARE-AI is looking for related terms…'
+                      : aiState.error ? <span className="text-error">iCARE-AI is unavailable: {aiState.error}</span>
+                      : ai && aiAdded ? `✦ iCARE-AI added ${aiAdded} related term${aiAdded === 1 ? '' : 's'}; what only they find is marked ✦`
+                      : question ? ''
+                      : mode === 'criteria' ? '✦ iCARE-AI proposes related terms for medication, measurement and keyword criteria'
+                      : '✦ iCARE-AI proposes related terms for your description'}
+                  </span>
+                )}
+                {hierAvailable === false && <span className="opacity-50 text-xs">Concept-hierarchy matching is unavailable on this server.</span>}
+              </div>
+            </div>
+          </div>
+
+          <div className="lab5-switch" role="radiogroup" aria-label="How to describe the cohorts">
+            <button type="button" role="radio" aria-checked={mode === 'text'} onClick={() => change(() => setMode('text'))}><Edit3 size={20} /> Free text description</button>
+            <button type="button" role="radio" aria-checked={mode === 'criteria'} onClick={() => change(() => setMode('criteria'))}><List size={20} /> Criteria selection</button>
+          </div>
         </div>
-        <div className="relative mt-4 flex items-center gap-4">
-          <button type="button" className="lab5-plus" aria-label="Add a criterion" aria-expanded={adding} onClick={() => setAdding(!adding)}>
-            <Plus size={26} />
-          </button>
-          <span className="text-sm opacity-60">{adding ? 'Choose what the next line asks for' : 'Add a line'}</span>
-          {active.length > 0 && (
-            <button type="button" className="ml-auto text-sm link link-hover opacity-70"
-                    onClick={() => change(() => setLines(ls => ls.map(l => ({...l, values: []}))))}>Clear all values</button>
-          )}
-          {adding && (
-            <Popover onClose={() => setAdding(false)} className="top-14 left-0 w-80">
-              <ul className="menu menu-sm p-1">
-                {(Object.keys(LINE) as LineType[]).map(t => (
-                  <li key={t}>
-                    <button type="button" onClick={() => { change(() => setLines(ls => [...ls, newLine(t)])); setAdding(false); }}>
-                      <span className="font-medium">{LINE[t].menu}</span>
-                      <span className="opacity-50 text-xs ml-auto">…{lines.length ? LINE[t].next : LINE[t].first}</span>
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            </Popover>
-          )}
-        </div>
-       </div>
       </section>
 
-      {/* Cards */}
-      <section className="max-w-7xl mx-auto px-6 pb-20">
-        <div className="flex items-baseline gap-3 mb-4 text-sm" aria-live="polite">
-          {isLoading && !all.length ? <span className="opacity-60">Loading cohorts…</span> : active.length === 0 ? (
-            <span><b>{all.length}</b> cohorts. Fill in a line above to narrow them down.</span>
+      {/* Results */}
+      <section className="max-w-[110rem] mx-auto px-6 pb-32">
+        <div className="mb-2 text-sm" aria-live="polite">
+          {isLoading && !all.length ? <span className="opacity-60">Loading cohorts…</span> : actives.length === 0 ? (
+            <span><b>{all.length}</b> cohorts. {mode === 'criteria' ? 'Fill in a criterion above to narrow them down.' : 'Describe what you need above to narrow them down.'}</span>
           ) : (
-            <span><b>{perfectCount}</b> {perfectCount === 1 ? 'cohort matches' : 'cohorts match'} every line{matching.length > perfectCount && <>, <b>{matching.length - perfectCount}</b> some of them</>}.</span>
+            <span><b>{fullCount}</b> {fullCount === 1 ? 'cohort meets' : 'cohorts meet'} every criterion, <b>{byBand('near').length}</b> miss one, <b>{byBand('some').length}</b> meet some.</span>
           )}
         </div>
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-          {matching.map(r => (
-            <CohortCard key={r.c.cohort_id} r={r} lines={active} tree={tree} stats={stats[r.c.cohort_id]}
-                        onOpen={() => setOverlay(r.c.cohort_id)} onVar={name => openVar(r.c.cohort_id, name)} />
-          ))}
-        </div>
-        {others.length > 0 && (
-          <div className="mt-8">
-            <button type="button" className="text-sm link link-hover opacity-70" onClick={() => setShowOthers(!showOthers)}>
-              {showOthers ? 'Hide' : 'Show'} the {others.length} cohorts that match no line
-            </button>
-            {showOthers && (
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5 mt-4 opacity-60">
-                {others.map(r => <CohortCard key={r.c.cohort_id} r={r} lines={active} tree={tree} onOpen={() => setOverlay(r.c.cohort_id)} onVar={name => openVar(r.c.cohort_id, name)} />)}
+        {actives.length > 0 && <Legend />}
+
+        {actives.length === 0 ? (
+          <div className="lab5-grid mt-4">{results.map(r => <CohortCard key={r.c.cohort_id} {...cardProps(r)} />)}</div>
+        ) : (
+          <>
+            <BandSection title="Meet every criterion" rows={byBand('full')} empty="No cohort meets every criterion. The cohorts below miss one or more; each card names what is missing." render={r => <CohortCard key={r.c.cohort_id} {...cardProps(r)} />} />
+            <BandSection title="Miss one criterion" hint="the missing criterion is named on each card" rows={byBand('near')} render={r => <CohortCard key={r.c.cohort_id} {...cardProps(r)} />} />
+            <BandSection title="Meet some criteria" rows={byBand('some')} render={r => <CohortCard key={r.c.cohort_id} {...cardProps(r)} />} />
+            {byBand('none').length > 0 && (
+              <div className="mt-8">
+                <button type="button" className="text-sm link link-hover opacity-70" onClick={() => setShowNone(!showNone)}>
+                  {showNone ? 'Hide' : 'Show'} the {byBand('none').length} cohorts that meet no criterion
+                </button>
+                {showNone && <div className="lab5-grid mt-4 opacity-60">{byBand('none').map(r => <CohortCard key={r.c.cohort_id} {...cardProps(r)} />)}</div>}
               </div>
             )}
-          </div>
+          </>
         )}
       </section>
 
-      {overlayResult && <StudyOverlay r={overlayResult} lines={active} tree={tree} onClose={() => setOverlay(null)} onVar={name => openVar(overlayResult.c.cohort_id, name)} stats={stats[overlayResult.c.cohort_id]} />}
+      {shortlist.length > 0 && (
+        <ShortlistTray ids={shortlist} onRemove={togglePin} onClear={() => setShortlist([])} onCompare={() => setComparing(true)} onDcr={addShortlistToDcr} />
+      )}
+      {toast && <div className="toast toast-center toast-top z-50"><div className="alert alert-success text-sm max-w-xl">{toast}</div></div>}
+
+      {comparing && (
+        <CompareView rows={shortlist.map(id => results.find(r => r.c.cohort_id === id)).filter(Boolean) as Result[]} actives={actives}
+                     hasStats={hasStats} onVar={openVar} onClose={() => setComparing(false)} onOpen={id => { setComparing(false); setOverlay(id); }} onRemove={togglePin} />
+      )}
+      {overlayResult && <StudyOverlay r={overlayResult} actives={actives} onClose={() => setOverlay(null)} onVar={name => openVar(overlayResult.c.cohort_id, name)} hasStats={name => hasStats(overlayResult.c.cohort_id, name)} />}
       {graph && (
         <VariableGraphModal isOpen cohortId={graph.cohortId} variableName={graph.name}
                             variableLabel={cohorts[graph.cohortId]?.variables?.[graph.name]?.var_label}
@@ -283,51 +368,198 @@ export default function CohortsV5() {
       )}
 
       <style jsx global>{`
-        .lab5 { --lab-ink: oklch(var(--bc)); --lab-surface: oklch(var(--b1)); --lab-line: oklch(var(--b3)); --lab-muted: oklch(var(--bc) / .6); }
+        .lab5 {
+          --hl-design: #e5dcff; --hl-size: #ffe39b; --hl-period: #cbe6ff; --hl-morbidity: #ffd0da; --hl-variable: #bdeed6;
+          --hl-age: #ffd9bd; --hl-country: #d9e1ff; --hl-text: #e6e6e6; --hl-resource: #c9eff2; --hl-ai: #a78bfa;
+        }
+        html[data-theme='dark'] .lab5 {
+          --hl-design: rgba(160,130,255,.32); --hl-size: rgba(255,200,60,.30); --hl-period: rgba(90,170,255,.30); --hl-morbidity: rgba(255,110,140,.30);
+          --hl-variable: rgba(60,210,150,.28); --hl-age: rgba(255,150,80,.30); --hl-country: rgba(120,140,255,.30); --hl-text: rgba(200,200,200,.22); --hl-resource: rgba(70,200,210,.28); --hl-ai: rgba(167,139,250,.7);
+        }
         .lab5-sentence { font-size: clamp(1.25rem, 2.4vw, 1.85rem); line-height: 1.6; font-weight: 300; letter-spacing: -0.01em; }
-        .lab5-line { position: relative; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 .4em; }
+        .lab5-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 .4em; }
         .lab5-blank { font-weight: 500; color: oklch(var(--p)); border-bottom: 2px solid currentColor; padding: 0 .1em; text-align: left; }
         .lab5-blank[data-empty='1'] { color: inherit; opacity: .45; border-bottom-style: dashed; font-weight: 300; }
         .lab5-blank:hover { opacity: 1; }
-        .lab5-blank:focus-visible, .lab5-plus:focus-visible, .lab5-card:focus-visible { outline: 2px solid oklch(var(--p)); outline-offset: 3px; }
-        .lab5-remove { opacity: 0; transition: opacity .15s; align-self: center; }
-        .lab5-line:hover .lab5-remove, .lab5-remove:focus-visible { opacity: .5; }
+        .lab5 button:focus-visible, .lab5-card:focus-visible { outline: 2px solid oklch(var(--p)); outline-offset: 3px; }
+        .lab5-gutter { width: 52px; flex-shrink: 0; display: flex; justify-content: center; }
         .lab5-plus { width: 52px; height: 52px; border-radius: 999px; display: grid; place-items: center; background: oklch(var(--p)); color: oklch(var(--pc)); box-shadow: 0 2px 8px rgba(0,0,0,.15); }
         .lab5-plus:hover { transform: scale(1.04); }
-        .lab5-card { aspect-ratio: 1 / 1; }
-        @media (max-width: 767px) { .lab5-card { aspect-ratio: auto; min-height: 320px; } }
+        .lab5-minus { width: 40px; height: 40px; border-radius: 999px; display: grid; place-items: center; background: oklch(var(--b3)); color: oklch(var(--bc)); box-shadow: 0 1px 4px rgba(0,0,0,.12); transition: background .15s, color .15s; }
+        .lab5-minus:hover { background: oklch(var(--er)); color: oklch(var(--erc)); }
+        .lab5-switch { display: flex; flex-direction: column; gap: 6px; padding: 6px; border-radius: 18px; background: oklch(var(--b1)); box-shadow: 0 1px 6px rgba(0,0,0,.08); flex-shrink: 0; }
+        .lab5-switch button { display: flex; align-items: center; gap: 10px; padding: 14px 20px; border-radius: 13px; font-size: 1.05rem; font-weight: 500; white-space: nowrap; }
+        .lab5-switch button[aria-checked='true'] { background: oklch(var(--p)); color: oklch(var(--pc)); }
+        .lab5-switch button[aria-checked='false'] { opacity: .7; }
+        .lab5-switch button[aria-checked='false']:hover { opacity: 1; background: oklch(var(--b2)); }
+        @media (max-width: 1023px) { .lab5-switch { flex-direction: row; align-self: center; } .lab5-switch button { padding: 10px 14px; font-size: .95rem; } }
+        .lab5-grid { display: grid; gap: 1.25rem; grid-template-columns: repeat(auto-fill, minmax(min(100%, 27rem), 1fr)); }
+        .lab5-composer { position: relative; border-bottom: 2px solid oklch(var(--bc) / .8); padding-bottom: 6px; }
+        .lab5-type { font-size: clamp(1.2rem, 2vw, 1.6rem); line-height: 1.5; font-family: inherit; letter-spacing: -0.01em; white-space: pre-wrap; overflow-wrap: break-word; padding: 0; margin: 0; }
+        .lab5-mirror { min-height: 4.5em; color: transparent; }
+        .lab5-input { position: absolute; inset: 0 0 6px 0; width: 100%; height: calc(100% - 6px); resize: none; background: transparent; border: 0; outline: none; overflow: hidden; caret-color: oklch(var(--p)); }
+        .lab5-input::placeholder { opacity: .45; }
         ::view-transition-group(*) { animation-duration: .35s; }
       `}</style>
     </main>
   );
 }
 
-// ------------------------------------------------------------- one line
+// ---------------------------------------------------------- shared bits
 
-function SentenceLine({line, first, cohorts, tree, onChange, onRemove}: {
-  line: Line; first: boolean; cohorts: Record<string, Cohort>; tree: Icd10Tree; onChange: (l: Line) => void; onRemove: () => void;
+/** iCARE-AI's related terms for one criterion: each with the cohorts it adds, removable. */
+function AiTerms({terms, adds, onReject, rejectedCount, onRestore, className = ''}: {
+  terms: string[]; adds?: Record<string, number>; onReject: (t: string) => void; rejectedCount?: number; onRestore?: () => void; className?: string;
+}) {
+  if (!terms.length && !rejectedCount) return null;
+  return (
+    <div className={`flex flex-wrap items-center gap-1 text-xs ${className}`}>
+      <span className="text-violet-600 dark:text-violet-400 font-medium" title="Related terms iCARE-AI added. What only they find is marked ✦ and counted apart.">✦ iCARE-AI also looks for</span>
+      {terms.map(t => (
+        <span key={t} className="inline-flex items-center gap-1 rounded-full border border-violet-300 dark:border-violet-700 pl-2 pr-0.5" title={`${adds?.[t] ?? 0} cohort${adds?.[t] === 1 ? '' : 's'} match this criterion only through “${t}”`}>
+          {t}<span className="opacity-60 tabular-nums">+{adds?.[t] ?? 0}</span>
+          <button type="button" className="btn btn-ghost btn-xs btn-circle min-h-0 h-4 w-4" aria-label={`Stop looking for ${t}`} onClick={() => onReject(t)}><X size={10} /></button>
+        </span>
+      ))}
+      {!!rejectedCount && onRestore && <button type="button" className="link link-hover opacity-60" onClick={onRestore}>restore {rejectedCount} removed</button>}
+    </div>
+  );
+}
+
+/** "12 cohorts meet this · without it, 3 more would match". */
+function CountLine({count, nCohorts, hasOthers}: {count?: CritCount; nCohorts: number; hasOthers: boolean}) {
+  if (!count) return null;
+  return (
+    <span className="text-xs opacity-60 tabular-nums" title="Cohorts meeting this criterion (incl. through iCARE-AI), and how many more would meet every criterion if it were removed">
+      {count.met} of {nCohorts} cohorts{hasOthers && <> · <span className={count.gain > 0 ? 'text-amber-700 dark:text-amber-400 opacity-100' : ''}>without it: +{count.gain}</span></>}
+    </span>
+  );
+}
+
+function Legend() {
+  return (
+    <div className="flex flex-wrap gap-x-5 gap-y-1 text-xs opacity-70 mb-2">
+      {(['met', 'ai', 'partial', 'missed'] as Status[]).map(s => <span key={s} className="inline-flex items-center gap-1.5"><span className={`w-5 h-1.5 rounded-full ${STATUS_CLS[s]}`} />{STATUS_WORD[s]}</span>)}
+      <span>In the lists: ◆ its standard concept · ↳ a broader concept · ✦ found by iCARE-AI · <span className="underline decoration-dotted">no concept</span> = not mapped · <BarChart2 size={11} className="inline" /> statistics · <Info size={11} className="inline" /> no statistics</span>
+    </div>
+  );
+}
+
+function BandSection({title, hint, rows, empty, render}: {title: string; hint?: string; rows: Result[]; empty?: string; render: (r: Result) => React.ReactNode}) {
+  if (!rows.length && !empty) return null;
+  return (
+    <div className="mt-6">
+      <h2 className="text-sm font-semibold mb-3">{title} <span className="font-normal opacity-60">· {rows.length}{hint ? ` · ${hint}` : ''}</span></h2>
+      {rows.length ? <div className="lab5-grid">{rows.map(render)}</div> : <p className="text-sm opacity-60">{empty}</p>}
+    </div>
+  );
+}
+
+// --------------------------------------------------------- free text mode
+
+const HL: Record<string, string> = {
+  design: 'var(--hl-design)', size: 'var(--hl-size)', period: 'var(--hl-period)', morbidity: 'var(--hl-morbidity)', variable: 'var(--hl-variable)',
+  age: 'var(--hl-age)', country: 'var(--hl-country)', text: 'var(--hl-text)', resource: 'var(--hl-resource)', ai: 'var(--hl-ai)',
+};
+
+function FreeText({text, setText, parsed, actives, aiOff, counts, nCohorts, onRemove, onRestore, removedCount, onKeyword, onReject}: {
+  text: string; setText: (t: string) => void; parsed: ParseResult; actives: Active[]; aiOff: boolean; counts: Record<string, CritCount>; nCohorts: number;
+  onRemove: (id: string) => void; onRestore: () => void; removedCount: number; onKeyword: (w: string) => void; onReject: (id: string, t: string) => void;
+}) {
+  // Focus the box once the mode-switch transition has run (autoFocus is lost in it).
+  const box = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => { const t = setTimeout(() => box.current?.focus(), 400); return () => clearTimeout(t); }, []);
+  const marks = useMemo(() => {
+    const out: React.ReactNode[] = [];
+    let i = 0;
+    parsed.spans.forEach((s, k) => {
+      if (s.start < i) return;
+      if (s.start > i) out.push(text.slice(i, s.start));
+      out.push(<mark key={k} style={{background: HL[s.kind], color: 'transparent', borderRadius: 4}}>{text.slice(s.start, s.end)}</mark>);
+      i = s.end;
+    });
+    out.push(text.slice(i) + '​');
+    return out;
+  }, [parsed, text]);
+  return (
+    <div className="flex flex-col gap-3 max-w-[48rem]">
+      <div className="text-lg opacity-70">Describe the cohorts you need</div>
+      <div className="lab5-composer">
+        <div aria-hidden className="lab5-type lab5-mirror">{marks}</div>
+        <textarea ref={box} className="lab5-type lab5-input" value={text} spellCheck={false} aria-label="Describe the cohorts you need"
+                  placeholder="e.g. heart-failure trials with more than 1000 patients, NT-proBNP at baseline and follow-up, on beta blockers"
+                  onChange={e => setText(e.target.value)} />
+      </div>
+      {!text && (
+        <div className="flex flex-col gap-1 text-sm">
+          <span className="opacity-60">Start from an example</span>
+          {EXAMPLE_QUERIES.map(q => <button key={q} type="button" className="text-left link link-hover text-primary" onClick={() => setText(q)}>{q}</button>)}
+        </div>
+      )}
+      {actives.length > 0 && (
+        <div className="flex flex-col gap-2" aria-label="Criteria read from your description">
+          {actives.map(a => (
+            <div key={a.id} className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <span className="inline-flex items-center gap-1.5 text-sm rounded-lg pl-2.5 pr-1 py-0.5"
+                    style={{background: a.kind === 'ai' ? 'transparent' : HL[a.kind || 'text'], border: a.kind === 'ai' ? '1.5px dashed var(--hl-ai)' : '1.5px solid transparent'}}>
+                <span className="text-xs opacity-60">{a.kind === 'ai' ? '✦ iCARE-AI' : a.short}</span>
+                <span>{a.text}</span>
+                <button type="button" className="btn btn-ghost btn-xs btn-circle min-h-0 h-5 w-5" aria-label={`Remove the criterion ${a.text}`} onClick={() => onRemove(a.id)}><X size={12} /></button>
+              </span>
+              <CountLine count={counts[a.id]} nCohorts={nCohorts} hasOthers={actives.length > 1} />
+              {a.kind !== 'ai' && <AiTerms terms={a.aiTerms || []} adds={counts[a.id]?.aiAdds} onReject={t => onReject(a.id, t)} />}
+              {a.kind === 'ai' && a.aiTerms && <span className="text-xs opacity-60">looks for {a.aiTerms.join(', ')}</span>}
+            </div>
+          ))}
+          {removedCount > 0 && <button type="button" className="text-xs link link-hover opacity-60 w-fit" onClick={onRestore}>Restore removed criteria</button>}
+        </div>
+      )}
+      {text && parsed.leftovers.length > 0 && (
+        <div className="flex flex-wrap gap-1 items-center text-sm">
+          <span className="opacity-60">{aiOff ? 'Not understood (add as a keyword):' : 'Left to iCARE-AI, or add as a keyword:'}</span>
+          {parsed.leftovers.slice(0, 8).map(w => (
+            <button key={w} type="button" className="px-2 rounded-full border border-dashed border-base-content/30 opacity-70 hover:opacity-100 text-xs" onClick={() => onKeyword(w)}>{w} +</button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ------------------------------------------------------ criteria mode
+
+function SentenceLine({line, first, cohorts, tree, exclusions, onChange, count, nCohorts, hasOthers, aiTerms, rejectedCount, onReject, onRestore, pool}: {
+  line: Line; first: boolean; cohorts: Record<string, Cohort>; tree: Icd10Tree; exclusions: Exclusions; onChange: (l: Line) => void;
+  count?: CritCount; nCohorts: number; hasOthers: boolean; aiTerms: string[]; rejectedCount: number;
+  onReject: (t: string) => void; onRestore: () => void; pool: () => Set<string> | null;
 }) {
   const [open, setOpen] = useState(false);
   const def = LINE[line.type];
   const label = (v: string) => line.type === 'icd' ? (tree.nodes.get(v)?.label || tree.nodes.get(v)?.code || v)
-    : line.type === 'design' ? DESIGN_LABEL[v as DesignKey] : line.type === 'size' ? `${fmt(+v)}` : v;
-  const joiner = line.mode === 'all' ? ' and ' : ' or ';
+    : line.type === 'design' ? DESIGN_LABEL[v as DesignKey] : line.type === 'size' ? fmt(+v) : valueLabel(v);
   return (
-    <div className="lab5-line">
-      {first && <span>I am looking for a study</span>}
-      <span>{first ? def.first : def.next}</span>
-      <span className="relative">
-        <button type="button" className="lab5-blank" data-empty={line.values.length ? '0' : '1'} aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen(!open)}>
-          {line.values.length ? line.values.map(label).join(joiner) : def.blank} <span aria-hidden className="text-[.6em] align-middle">▾</span>
-        </button>
-        {open && (
-          <Popover onClose={() => setOpen(false)} className="top-full mt-2 left-0 w-[min(40rem,90vw)]">
-            <Picker line={line} cohorts={cohorts} tree={tree} onChange={onChange} onDone={() => setOpen(false)} />
-          </Popover>
-        )}
-      </span>
-      {line.type === 'size' && <span>participants</span>}
-      <button type="button" className="lab5-remove" aria-label={`Remove the line “${def.next}”`} onClick={onRemove}><X size={18} /></button>
+    <div className="flex flex-col">
+      <div className="lab5-line">
+        {first && <span>I am looking for a study</span>}
+        <span>{first ? def.first : def.next}</span>
+        <span className="relative">
+          <button type="button" className="lab5-blank" data-empty={line.values.length ? '0' : '1'} aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen(!open)}>
+            {line.values.length ? line.values.map(label).join(line.mode === 'all' ? ' and ' : ' or ') : def.blank} <span aria-hidden className="text-[.6em] align-middle">▾</span>
+          </button>
+          {open && (
+            <Popover onClose={() => setOpen(false)} className="top-full mt-2 left-0 w-[min(46rem,92vw)]">
+              <Picker line={line} cohorts={cohorts} tree={tree} exclusions={exclusions} pool={pool()} onChange={onChange} onDone={() => setOpen(false)} />
+            </Popover>
+          )}
+        </span>
+        {line.type === 'size' && <span>participants</span>}
+      </div>
+      {line.values.length > 0 && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 -mt-0.5 mb-1">
+          <CountLine count={count} nCohorts={nCohorts} hasOthers={hasOthers} />
+          <AiTerms terms={aiTerms} adds={count?.aiAdds} onReject={onReject} rejectedCount={rejectedCount} onRestore={onRestore} />
+        </div>
+      )}
     </div>
   );
 }
@@ -348,51 +580,56 @@ function Popover({children, onClose, className = ''}: {children: React.ReactNode
   );
 }
 
-// ------------------------------------------------------------- pickers
-
-function Picker({line, cohorts, tree, onChange, onDone}: {line: Line; cohorts: Record<string, Cohort>; tree: Icd10Tree; onChange: (l: Line) => void; onDone: () => void}) {
+function Picker({line, cohorts, tree, exclusions, pool, onChange, onDone}: {line: Line; cohorts: Record<string, Cohort>; tree: Icd10Tree; exclusions: Exclusions; pool: Set<string> | null; onChange: (l: Line) => void; onDone: () => void}) {
   const def = LINE[line.type];
   const toggle = (v: string) => {
     if (def.single) { onChange({...line, values: line.values[0] === v ? [] : [v]}); onDone(); return; }
     onChange({...line, values: line.values.includes(v) ? line.values.filter(x => x !== v) : [...line.values, v]});
   };
-  const footer = !def.single && (
-    <div className="flex items-center gap-3 border-t border-base-300 px-4 py-2 text-sm">
-      {line.values.length > 1 && (
-        <div className="join">
-          {(['any', 'all'] as const).map(m => (
-            <button key={m} type="button" className={`join-item btn btn-xs ${line.mode === m ? 'btn-primary' : 'btn-ghost'}`} onClick={() => onChange({...line, mode: m})}>
-              {m === 'any' ? 'Any of these' : 'All of these'}
-            </button>
-          ))}
+  const domain = CLOUD[line.type];
+  const cs = Object.values(cohorts);
+  const inPool = (pred: (c: Cohort) => boolean) => (pool ? cs.filter(c => pool.has(c.cohort_id) && pred(c)).length : undefined);
+  return (
+    <div className="flex flex-col max-h-[72vh]">
+      {pool && <div className="px-4 pt-3 text-xs opacity-60">→ N: how many cohorts would then meet every criterion</div>}
+      {domain && <Cloud domain={domain} cohorts={cohorts} exclusions={exclusions[domain] || []} pool={pool} selected={line.values} onToggle={toggle} />}
+      {line.type === 'icd' && <IcdList tree={tree} cohorts={cohorts} pool={pool} selected={line.values} onToggle={toggle} />}
+      {line.type === 'design' && <OptionList options={(['rct', 'observational', 'other'] as DesignKey[]).map(d => [d, DESIGN_LABEL[d], cs.filter(c => designOf(c) === d).length, inPool(c => designOf(c) === d)])} selected={line.values} onToggle={toggle} />}
+      {line.type === 'size' && <OptionList options={SIZE_OPTIONS.map(s => [s, `${fmt(+s)} participants`, cs.filter(c => (participants(c) || 0) >= +s).length, inPool(c => (participants(c) || 0) >= +s)])} selected={line.values} onToggle={toggle} />}
+      {line.type === 'period' && <OptionList options={YEAR_OPTIONS.map(y => [y, y, cs.filter(c => (yearOf(c.study_start) || 0) >= +y).length, inPool(c => (yearOf(c.study_start) || 0) >= +y)])} selected={line.values} onToggle={toggle} />}
+      {line.type === 'country' && <OptionList options={COUNTRIES.map(([l]) => [l, l, cs.filter(c => countriesOf(c).includes(l)).length, inPool(c => countriesOf(c).includes(l))] as [string, string, number, number | undefined]).filter(o => o[2] > 0)} selected={line.values} onToggle={toggle} />}
+      {line.type === 'keyword' && <KeywordInput selected={line.values} onToggle={toggle} />}
+      {!def.single && (
+        <div className="flex items-center gap-3 border-t border-base-300 px-4 py-2 text-sm">
+          {line.values.length > 1 && (
+            <div className="join">
+              {(['any', 'all'] as const).map(m => (
+                <button key={m} type="button" className={`join-item btn btn-xs ${line.mode === m ? 'btn-primary' : 'btn-ghost'}`} onClick={() => onChange({...line, mode: m})}>
+                  {m === 'any' ? 'Any of these' : 'All of these'}
+                </button>
+              ))}
+            </div>
+          )}
+          {line.values.length > 0 && <button type="button" className="link link-hover opacity-70" onClick={() => onChange({...line, values: []})}>Clear this criterion</button>}
+          <button type="button" className="btn btn-sm btn-primary ml-auto" onClick={onDone}>Done</button>
         </div>
       )}
-      {line.values.length > 0 && <button type="button" className="link link-hover opacity-70" onClick={() => onChange({...line, values: []})}>Clear</button>}
-      <button type="button" className="btn btn-sm btn-primary ml-auto" onClick={onDone}>Done</button>
-    </div>
-  );
-  const domain = CLOUD[line.type];
-  return (
-    <div className="flex flex-col max-h-[70vh]">
-      {domain && <Cloud domain={domain} cohorts={cohorts} selected={line.values} onToggle={toggle} />}
-      {line.type === 'icd' && <IcdList tree={tree} cohorts={cohorts} selected={line.values} onToggle={toggle} />}
-      {line.type === 'design' && <OptionList options={(['rct', 'observational', 'other'] as DesignKey[]).map(d => [d, DESIGN_LABEL[d], Object.values(cohorts).filter(c => designOf(c) === d).length])} selected={line.values} onToggle={toggle} />}
-      {line.type === 'size' && <OptionList options={SIZE_OPTIONS.map(s => [s, `${fmt(+s)} participants`, Object.values(cohorts).filter(c => (participants(c) || 0) >= +s).length])} selected={line.values} onToggle={toggle} />}
-      {line.type === 'period' && <OptionList options={YEAR_OPTIONS.map(y => [y, y, Object.values(cohorts).filter(c => (yearOf(c.study_start) || 0) >= +y).length])} selected={line.values} onToggle={toggle} />}
-      {line.type === 'country' && <OptionList options={COUNTRIES.map(([l]) => [l, l, Object.values(cohorts).filter(c => countriesOf(c).includes(l)).length] as [string, string, number]).filter(o => o[2] > 0)} selected={line.values} onToggle={toggle} />}
-      {line.type === 'keyword' && <KeywordInput selected={line.values} onToggle={toggle} />}
-      {footer}
     </div>
   );
 }
 
-function OptionList({options, selected, onToggle}: {options: [string, string, number][]; selected: string[]; onToggle: (v: string) => void}) {
+function PoolBadge({n}: {n?: number}) {
+  if (n === undefined) return null;
+  return <span className={`ml-1 text-[0.62rem] font-semibold rounded px-1 ${n > 0 ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200' : 'bg-base-200 opacity-60'}`} title={`${n} cohort${n === 1 ? '' : 's'} would then meet every criterion`}>→{n}</span>;
+}
+
+function OptionList({options, selected, onToggle}: {options: [string, string, number, number | undefined][]; selected: string[]; onToggle: (v: string) => void}) {
   return (
     <ul className="menu p-2">
-      {options.map(([v, l, n]) => (
+      {options.map(([v, l, n, p]) => (
         <li key={v}>
           <button type="button" className={selected.includes(v) ? 'active' : ''} onClick={() => onToggle(v)}>
-            {l}<span className="ml-auto opacity-60 text-xs">{n} cohort{n === 1 ? '' : 's'}</span>
+            {l}<span className="ml-auto opacity-60 text-xs">{n} {n === 1 ? 'study' : 'studies'}</span><PoolBadge n={p} />
           </button>
         </li>
       ))}
@@ -408,65 +645,79 @@ function KeywordInput({selected, onToggle}: {selected: string[]; onToggle: (v: s
       <input autoFocus className="input input-bordered input-sm" placeholder="Type a word or phrase and press Enter" value={q}
              onChange={e => setQ(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && q.trim()) { onToggle(q.trim()); setQ(''); } }} />
       <div className="flex flex-wrap gap-1">{selected.map(s => <button key={s} type="button" className="badge badge-primary gap-1" onClick={() => onToggle(s)}>{s} <X size={10} /></button>)}</div>
-      <p className="text-xs opacity-60">Looked for in the study metadata (objective, outcomes, inclusion and exclusion criteria…) and in every variable name and label.</p>
+      <p className="text-xs opacity-60">Looked for in the study metadata (objective, outcomes, inclusion and exclusion criteria…), in every variable name and label, and in the concepts above the variables in the OMOP hierarchy.</p>
     </div>
   );
 }
 
-/** Word cloud of the domain's label phrases, sized by how many cohorts have each. */
-function Cloud({domain, cohorts, selected, onToggle}: {domain: DomainKey; cohorts: Record<string, Cohort>; selected: string[]; onToggle: (v: string) => void}) {
-  const vocab = useMemo(() => phraseVocabulary(cohorts, domain), [cohorts, domain]);
+const wordsOf = (s: string) => s.toLowerCase().split(/[^a-z0-9äöüß\-]+/).filter(w => w.length >= 3);
+
+/** Word cloud of the domain's phrases and concept names, sized by how many
+ * studies have each. Two colours: what is in the selection (solid when
+ * selected, tinted when it shares a word with a selected item), and the rest. */
+function Cloud({domain, cohorts, exclusions, pool, selected, onToggle}: {domain: DomainKey; cohorts: Record<string, Cohort>; exclusions: string[]; pool: Set<string> | null; selected: string[]; onToggle: (v: string) => void}) {
+  const vocab = useMemo(() => phraseVocabulary(cohorts, domain, exclusions).filter(p => p.status === 'shown'), [cohorts, domain, exclusions]);
   const [q, setQ] = useState('');
-  const [words, setWords] = useState<'all' | '1' | '2'>('all');
+  const [kind, setKind] = useState<'all' | '1' | '2' | '3' | 'concept'>('all');
   const shown = useMemo(() => {
     const d = q.trim().toLowerCase();
-    const f = vocab.filter(p => (words === 'all' || String(p.words) === words) && (!d || p.text.includes(d)));
-    return f.slice(0, d ? 300 : 140).sort((a, b) => a.text.localeCompare(b.text));
-  }, [vocab, q, words]);
+    const f = vocab.filter(p => (kind === 'all' || (kind === 'concept' ? p.kind === 'concept' : p.kind !== 'concept' && String(p.words) === kind)) && (!d || p.text.toLowerCase().includes(d)));
+    return f.slice(0, d ? 300 : 160).sort((a, b) => a.text.localeCompare(b.text));
+  }, [vocab, q, kind]);
+  const selWords = useMemo(() => new Set(selected.flatMap(s => wordsOf(valueLabel(s)))), [selected]);
   const max = Math.max(2, ...vocab.map(p => p.cohorts));
-  const size = (p: Phrase) => 0.78 + 0.75 * (Math.log(p.cohorts) / Math.log(max));
+  const scale = (p: Phrase) => Math.log(p.cohorts) / Math.log(max);
   return (
     <>
-      <div className="flex items-center gap-2 px-4 pt-4 pb-2">
-        <input autoFocus className="input input-bordered input-sm flex-1" placeholder={`Filter ${vocab.length} phrases`} value={q} onChange={e => setQ(e.target.value)} />
+      <div className="flex flex-wrap items-center gap-2 px-4 pt-4 pb-2">
+        <input autoFocus className="input input-bordered input-sm flex-1 min-w-[12rem]" placeholder={`Filter ${vocab.length} words, phrases and concepts`} value={q} onChange={e => setQ(e.target.value)} />
         <div className="join">
-          {([['all', 'All'], ['1', '1 word'], ['2', '2 words']] as const).map(([k, l]) => (
-            <button key={k} type="button" className={`join-item btn btn-xs ${words === k ? 'btn-active' : 'btn-ghost'}`} onClick={() => setWords(k)}>{l}</button>
+          {([['all', 'All'], ['1', '1 word'], ['2', '2 words'], ['3', '3 words'], ['concept', 'Concepts']] as const).map(([k, l]) => (
+            <button key={k} type="button" className={`join-item btn btn-xs ${kind === k ? 'btn-active' : 'btn-ghost'}`} onClick={() => setKind(k)}>{l}</button>
           ))}
         </div>
       </div>
       {selected.length > 0 && (
         <div className="flex flex-wrap gap-1 px-4 pb-2">
-          {selected.map(s => <button key={s} type="button" className="badge badge-primary gap-1" onClick={() => onToggle(s)}>{s} <X size={10} /></button>)}
+          {selected.map(s => <button key={s} type="button" className="badge badge-primary gap-1" onClick={() => onToggle(s)}>{valueLabel(s)} <X size={10} /></button>)}
         </div>
       )}
-      <div className="px-4 pb-4 overflow-y-auto flex flex-wrap gap-x-3 gap-y-1 items-baseline leading-tight">
+      <div className="px-4 pb-4 overflow-y-auto flex flex-wrap gap-x-3 gap-y-1.5 items-baseline leading-tight">
         {shown.map(p => {
-          const on = selected.includes(p.text);
+          const on = selected.includes(p.key);
+          const related = !on && wordsOf(p.text).some(w => selWords.has(w));
+          const cls = on ? 'bg-primary text-primary-content' : related ? 'bg-primary/15 text-primary' : 'text-base-content hover:bg-base-200';
+          const origin = p.kind === 'concept' ? 'Standardized concept' : p.words > 1 && !p.forms.includes('raw') ? 'Phrase of the labels with stop words removed' : 'Phrase of the labels';
+          const inPool = pool ? p.cohortIds.filter(id => pool.has(id)).length : undefined;
           return (
-            <button key={p.text} type="button" onClick={() => onToggle(p.text)} aria-pressed={on}
-                    title={`${p.cohorts} cohort${p.cohorts === 1 ? '' : 's'} · ${p.vars} variable${p.vars === 1 ? '' : 's'}`}
-                    className={`rounded px-1 transition-colors ${on ? 'bg-primary text-primary-content' : 'hover:bg-base-200'}`}
-                    style={{fontSize: `${size(p)}rem`, fontWeight: p.cohorts > 1 ? 500 : 400, opacity: on ? 1 : 0.55 + 0.45 * (Math.log(p.cohorts) / Math.log(max))}}>
-              {p.text}<sup className="ml-0.5 text-[0.55rem] opacity-60">{p.cohorts}</sup>
+            <button key={p.key} type="button" onClick={() => onToggle(p.key)} aria-pressed={on}
+                    title={`${origin}: ${p.vars} variable${p.vars === 1 ? '' : 's'} in ${p.cohorts} stud${p.cohorts === 1 ? 'y' : 'ies'}`}
+                    className={`rounded px-1 transition-colors ${cls}`}
+                    style={{fontSize: `${0.8 + 0.7 * scale(p)}rem`, fontWeight: p.cohorts > 1 ? 500 : 400, opacity: on || related ? 1 : 0.6 + 0.4 * scale(p)}}>
+              {p.kind === 'concept' && <span aria-label="concept" className="mr-0.5 text-[0.7em] align-middle">◆</span>}
+              <span className={p.kind === 'concept' ? 'italic' : ''}>{p.text}</span>
+              <span className="ml-1 text-[0.62rem] font-normal opacity-70 whitespace-nowrap">{p.vars} var{p.vars === 1 ? '' : 's'} in {p.cohorts} stud{p.cohorts === 1 ? 'y' : 'ies'}</span>
+              <PoolBadge n={inPool} />
             </button>
           );
         })}
-        {shown.length === 0 && <span className="opacity-60 text-sm">{vocab.length ? 'No phrase contains that.' : 'No cohort has variables in this domain yet.'}</span>}
+        {shown.length === 0 && <span className="opacity-60 text-sm">{vocab.length ? 'Nothing contains that.' : 'No cohort has variables in this domain yet.'}</span>}
       </div>
     </>
   );
 }
 
-/** The ICD-10 terms of the studies, as their tree (chapter, block, code). */
-function IcdList({tree, cohorts, selected, onToggle}: {tree: Icd10Tree; cohorts: Record<string, Cohort>; selected: string[]; onToggle: (v: string) => void}) {
+function IcdList({tree, cohorts, pool, selected, onToggle}: {tree: Icd10Tree; cohorts: Record<string, Cohort>; pool: Set<string> | null; selected: string[]; onToggle: (v: string) => void}) {
   const [q, setQ] = useState('');
   const counts = useMemo(() => {
-    const m = new Map<string, number>();
+    const m = new Map<string, {all: number; pool?: number}>();
     const cs = Object.values(cohorts);
-    tree.nodes.forEach(n => m.set(n.key, cs.filter(c => cohortMatchesIcd10(c, new Set([n.key]), tree)).length));
+    tree.nodes.forEach(n => {
+      const hit = cs.filter(c => cohortMatchesIcd10(c, new Set([n.key]), tree));
+      m.set(n.key, {all: hit.length, pool: pool ? hit.filter(c => pool.has(c.cohort_id)).length : undefined});
+    });
     return m;
-  }, [tree, cohorts]);
+  }, [tree, cohorts, pool]);
   const rows: [Icd10Node, number][] = [];
   const d = q.trim().toLowerCase();
   const matches = (n: Icd10Node): boolean => !d || `${n.label} ${n.code || ''}`.toLowerCase().includes(d) || n.children.some(matches);
@@ -478,6 +729,7 @@ function IcdList({tree, cohorts, selected, onToggle}: {tree: Icd10Tree; cohorts:
       <ul className="px-2 pb-2 overflow-y-auto">
         {rows.map(([n, depth]) => {
           const on = selected.includes(n.key);
+          const ct = counts.get(n.key);
           return (
             <li key={n.key}>
               <button type="button" onClick={() => onToggle(n.key)} aria-pressed={on}
@@ -485,7 +737,7 @@ function IcdList({tree, cohorts, selected, onToggle}: {tree: Icd10Tree; cohorts:
                       style={{paddingLeft: 8 + depth * 14}}>
                 <span>{n.label || n.code}</span>
                 {n.code && n.label && <span className="opacity-50 text-xs">{n.code}</span>}
-                <span className="ml-auto opacity-60 text-xs">{counts.get(n.key)}</span>
+                <span className="ml-auto opacity-60 text-xs">{ct?.all} {ct?.all === 1 ? 'study' : 'studies'}</span><PoolBadge n={ct?.pool} />
               </button>
             </li>
           );
@@ -498,114 +750,154 @@ function IcdList({tree, cohorts, selected, onToggle}: {tree: Icd10Tree; cohorts:
 
 // ------------------------------------------------------------------ cards
 
-type Result = {c: Cohort; evals: Record<string, LineEval>; score: number; met: number; perfect: boolean};
-
-const DOMAIN_COLORS: [DomainKey | 'other', string, string][] = [
-  ['measurement', '#4f6bd8', 'Measurement'], ['observation', '#2aa39a', 'Observation'], ['drug', '#d1823a', 'Drug'], ['condition', '#c2566e', 'Condition'], ['other', '#a3a9b5', 'Other'],
-];
-
-function lineValueText(l: Line, tree: Icd10Tree) {
-  const lab = (v: string) => l.type === 'icd' ? (tree.nodes.get(v)?.label || v) : l.type === 'design' ? DESIGN_LABEL[v as DesignKey] : l.type === 'size' ? `≥ ${fmt(+v)}` : l.type === 'period' ? `≥ ${v}` : v;
-  return l.values.map(lab).join(l.mode === 'all' ? ' + ' : ' / ');
-}
-
-function CohortCard({r, lines, tree, stats, onOpen, onVar}: {
-  r: Result; lines: Line[]; tree: Icd10Tree; stats?: Set<string> | 'loading'; onOpen: () => void; onVar: (name: string) => void;
+function CohortCard({r, actives, stats, hasStats, pinned, onPin, onOpen, onVar, onChart}: {
+  r: Result; actives: Active[]; stats?: Set<string> | 'loading'; hasStats: (name: string) => boolean; pinned: boolean;
+  onPin: () => void; onOpen: () => void; onVar: (name: string) => void; onChart: (name: string) => void;
 }) {
   const c = r.c;
   const n = participants(c);
   const icdTerms = Array.from(new Set(cohortIcd10Entries(c).map(e => e.term).filter(Boolean)));
-  const domains = useMemo(() => {
-    const m: Record<string, number> = {};
-    Object.values(c.variables || {}).forEach(v => { const k = domainKeyOf(v.omop_domain) || 'other'; m[k] = (m[k] || 0) + 1; });
-    return m;
-  }, [c]);
   const nVars = Object.keys(c.variables || {}).length;
+  const noDict = nVars === 0;
+  const mappedPct = nVars ? Math.round((1 - unmappedShare(c)) * 100) : 0;
   const vtName = `card-${c.cohort_id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
-  const border = !lines.length ? 'border-base-300' : r.perfect ? 'border-emerald-500' : 'border-amber-400';
+  const border = !actives.length ? 'border-base-300' : r.band === 'full' ? (r.viaAi ? 'border-violet-400' : 'border-emerald-500') : r.band === 'near' ? 'border-amber-400' : 'border-base-300';
+  const charted: PhraseHit[] = [];
+  actives.forEach(a => r.evals[a.id].vars.forEach(v => { if (hasStats(v.name) && !charted.some(x => x.name === v.name)) charted.push(v); }));
+  const missingActive = r.band === 'near' ? actives.find(a => a.id === r.missing[0]) : undefined;
+  const bound = actives.length ? participantsBound(r, actives) : null;
 
   return (
     <div role="button" tabIndex={0} onClick={onOpen} onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onOpen(); } }}
-         className={`lab5-card bg-base-100 rounded-2xl border-2 ${border} shadow-sm hover:shadow-md transition-shadow p-4 flex flex-col gap-2 cursor-pointer min-w-0 overflow-hidden`}
+         className={`lab5-card bg-base-100 rounded-2xl border-2 ${border} shadow-sm hover:shadow-md transition-shadow p-5 flex flex-col gap-3 cursor-pointer min-w-0 min-h-[20rem] ${noDict ? 'opacity-55 grayscale' : ''}`}
          style={{viewTransitionName: vtName} as React.CSSProperties} aria-label={`${c.cohort_id}, open the study`}>
-      <div className="flex items-start justify-between gap-2">
+      <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <h3 className="text-lg font-semibold leading-tight truncate">{c.cohort_id}</h3>
+          <h3 className="text-xl font-semibold leading-tight truncate">{c.cohort_id}</h3>
           <span className="badge badge-outline badge-sm mt-1 max-w-full truncate" title={c.institution}>{c.institution}</span>
         </div>
-        {lines.length > 0 && (
-          <div className="flex flex-col items-end shrink-0">
-            <span className={`text-xs font-semibold ${r.perfect ? 'text-emerald-600' : 'text-amber-600'}`}>{r.perfect ? 'Matches all' : `${r.met} of ${lines.length}`}</span>
-            <span className="flex gap-0.5 mt-1">
-              {lines.map(l => {
-                const s = r.evals[l.id].status;
-                return <span key={l.id} title={`${LINE[l.type].short}: ${lineValueText(l, tree)} — ${s === 'met' ? 'matches' : s === 'partial' ? 'partly' : 'no match'}`}
-                             className={`w-4 h-1.5 rounded-full ${s === 'met' ? 'bg-emerald-500' : s === 'partial' ? 'bg-amber-400' : 'bg-base-300'}`} />;
-              })}
-            </span>
-          </div>
-        )}
+        <div className="flex items-start gap-2 shrink-0">
+          {actives.length > 0 && (
+            <div className="flex flex-col items-end max-w-[13rem]">
+              <span className={`text-xs font-semibold text-right ${r.band === 'full' ? (r.viaAi ? 'text-violet-600' : 'text-emerald-600') : r.band === 'near' ? 'text-amber-600' : 'opacity-70'}`}>
+                {r.band === 'full' ? (r.viaAi ? `Every criterion · ${r.viaAi} only via iCARE-AI` : 'Meets every criterion')
+                  : r.band === 'near' && missingActive ? `Misses ${missingActive.short.toLowerCase()}: ${missingActive.text}`
+                  : `${r.met} of ${actives.length} criteria`}
+              </span>
+              <span className="flex gap-0.5 mt-1">
+                {actives.map(a => {
+                  const s = r.evals[a.id].status;
+                  return <span key={a.id} title={`${a.short}: ${a.text} — ${STATUS_WORD[s]}`} className={`w-5 h-1.5 rounded-full ${STATUS_CLS[s]}`} />;
+                })}
+              </span>
+            </div>
+          )}
+          <button type="button" className={`btn btn-ghost btn-sm btn-circle ${pinned ? 'text-amber-500' : 'opacity-50 hover:opacity-100'}`} aria-pressed={pinned}
+                  aria-label={pinned ? `Remove ${c.cohort_id} from the shortlist` : `Add ${c.cohort_id} to the shortlist`} title={pinned ? 'In your shortlist' : 'Add to the shortlist'}
+                  onClick={e => { e.stopPropagation(); onPin(); }}>
+            <Star size={18} fill={pinned ? 'currentColor' : 'none'} />
+          </button>
+        </div>
       </div>
 
       <div className="flex flex-wrap gap-1 items-center text-xs">
         {c.morbidity && <span className="badge badge-ghost badge-sm max-w-full truncate">{c.morbidity}</span>}
         {c.study_design && <span className="badge badge-ghost badge-sm">{c.study_design}</span>}
         {n && <span className="badge badge-ghost badge-sm gap-1"><Users size={11} />{fmt(n)}</span>}
-        <span className="inline-flex items-center gap-1" title={`Male ${c.male_percentage ?? '?'}% · Age ${c.age_group_inclusion || 'not reported'}`}>
-          <GenderPieChart malePercentage={c.male_percentage} femalePercentage={c.female_percentage} size={18} />
-          <AgeRangeWhisker ageRangeRaw={c.age_group_inclusion} width={48} height={18} />
-        </span>
-        {c.eda_version && <span className="badge badge-sm" style={{backgroundColor: '#dbeafe', color: '#1e3a8a', border: '1px solid #bfdbfe'}}>{c.eda_version === 'v1' ? 'profiling v1' : `profiling ${c.eda_version}`}</span>}
+        {c.eda_version && <span className="badge badge-sm" style={{backgroundColor: '#dbeafe', color: '#1e3a8a', border: '1px solid #bfdbfe'}}>{c.eda_version === 'v1' ? 'variable profiling v1' : `variable profiling ${c.eda_version}`}</span>}
         {c.shuffled_sample_generated_at && <span className="badge badge-sm" style={{backgroundColor: '#dbeafe', color: '#1e3a8a', border: '1px solid #bfdbfe'}}>shuffled sample</span>}
-        {!lines.length && icdTerms.slice(0, 3).map(t => <span key={t} className="badge badge-sm bg-amber-100 text-amber-800 border-amber-200">{t}</span>)}
-        {!lines.length && icdTerms.length > 3 && <span className="text-xs opacity-60">+{icdTerms.length - 3}</span>}
+        {noDict && <span className="badge badge-sm badge-outline">no data dictionary</span>}
+        {!actives.length && icdTerms.slice(0, 3).map(t => <span key={t} className="badge badge-sm bg-amber-100 text-amber-800 border-amber-200">{t}</span>)}
+        {!actives.length && icdTerms.length > 3 && <span className="text-xs opacity-60">+{icdTerms.length - 3}</span>}
       </div>
 
-      {lines.length === 0 ? (
-        <p className="text-sm opacity-75 line-clamp-6 flex-1">{c.study_objective || c.study_population || 'No study objective recorded.'}</p>
-      ) : (
-        <div className="flex-1 min-h-0 overflow-y-auto pr-1 flex flex-col gap-2 text-sm" onClick={e => e.stopPropagation()}>
-          {lines.map(l => <Matches key={l.id} line={l} e={r.evals[l.id]} tree={tree} stats={stats} onVar={onVar} />)}
+      <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+        <SexDonut male={c.male_percentage} female={c.female_percentage} />
+        <AgeScale raw={c.age_group_inclusion} />
+      </div>
+
+      {bound && (
+        <div className="text-xs rounded-lg bg-base-200 px-3 py-1.5" title={`${bound.parts.map(p => `${p.criterion}: ${p.variable}, ${fmt(p.count)} values`).join('\n')}${bound.capped ? '\nCapped at the number of participants.' : ''}\nThe best-recorded matching variable per criterion; the smallest of those counts. Fewer participants may have all of them together.`}>
+          <span className="font-semibold">At most {fmt(bound.value)}</span> participants can have {bound.parts.length > 1 ? `all ${bound.parts.length} measures` : 'this measure'} recorded
         </div>
       )}
 
-      <div className="mt-auto pt-1">
-        <div className="flex h-1.5 rounded-full overflow-hidden bg-base-200" title={DOMAIN_COLORS.map(([k, , l]) => `${l}: ${domains[k] || 0}`).join(' · ')}>
-          {nVars > 0 && DOMAIN_COLORS.map(([k, col]) => domains[k] ? <span key={k} style={{width: `${(domains[k] / nVars) * 100}%`, background: col}} /> : null)}
+      {actives.length === 0 ? (
+        <p className="text-sm opacity-75 line-clamp-4">{c.study_objective || c.study_population || 'No study objective recorded.'}</p>
+      ) : (
+        <div className="flex flex-col gap-2 text-sm" onClick={e => e.stopPropagation()}>
+          {actives.map(a => <Matches key={a.id} active={a} e={r.evals[a.id]} c={c} stats={stats} hasStats={hasStats} onVar={onVar} />)}
         </div>
-        <div className="flex justify-between text-[11px] opacity-60 mt-1">
-          <span>{nVars ? `${fmt(nVars)} variables` : 'No data dictionary'}</span>
-          <span>{[yearOf(c.study_start), yearOf(c.study_end)].some(Boolean) ? `${yearOf(c.study_start) ?? '?'}–${yearOf(c.study_end) ?? '…'}` : ''}</span>
-        </div>
+      )}
+
+      {charted.length > 0 && <Thumbs cohortId={c.cohort_id} vars={charted} onChart={onChart} />}
+
+      <div className="mt-auto flex justify-between text-[11px] opacity-60 pt-1">
+        <span>{nVars ? `${fmt(nVars)} variables · ${mappedPct}% mapped to standard concepts` : 'No data dictionary uploaded'}</span>
+        <span>{[yearOf(c.study_start), yearOf(c.study_end)].some(Boolean) ? `${yearOf(c.study_start) ?? '?'}–${yearOf(c.study_end) ?? '…'}` : ''}</span>
       </div>
     </div>
   );
 }
 
-function Matches({line, e, tree, stats, onVar}: {line: Line; e: LineEval; tree: Icd10Tree; stats?: Set<string> | 'loading'; onVar: (name: string) => void}) {
+/** Chart thumbnails of the matching variables that have summary statistics. */
+function Thumbs({cohortId, vars, onChart}: {cohortId: string; vars: PhraseHit[]; onChart: (name: string) => void}) {
+  const [failed, setFailed] = useState<Set<string>>(new Set());
+  const [all, setAll] = useState(false);
+  const ok = vars.filter(v => !failed.has(v.name));
+  const shown = all ? ok : ok.slice(0, 6);
+  if (!ok.length) return null;
+  return (
+    <div onClick={e => e.stopPropagation()}>
+      <div className="text-xs font-semibold opacity-70 mb-1.5">Distributions of the matching variables</div>
+      <div className="grid grid-cols-3 gap-2">
+        {shown.map(v => (
+          <button key={v.name} type="button" className="text-left rounded-lg border border-base-300 hover:border-primary bg-base-100 p-1 min-w-0" onClick={() => onChart(v.name)} title={`${v.name} — ${v.label}: open the chart`}>
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src={`/api/variable-graph/${encodeURIComponent(cohortId)}/${encodeURIComponent(v.name.toLowerCase())}`} alt={`Distribution of ${v.label}`} loading="lazy"
+                 className="w-full h-20 object-contain bg-white rounded" onError={() => setFailed(f => new Set(f).add(v.name))} />
+            <div className="font-mono text-[10px] truncate mt-1">{v.name}</div>
+            <div className="text-[10px] leading-tight opacity-70 line-clamp-2">{v.label}</div>
+          </button>
+        ))}
+      </div>
+      {ok.length > 6 && <button type="button" className="text-xs link link-hover opacity-70 mt-1" onClick={() => setAll(!all)}>{all ? 'Fewer charts' : `+${ok.length - 6} more charts`}</button>}
+    </div>
+  );
+}
+
+const HOW_MARK: Record<string, string> = {concept: '◆', hierarchy: '↳', ai: '✦'};
+
+function Matches({active, e, c, stats, hasStats, onVar}: {active: Active; e: LineEval; c: Cohort; stats?: Set<string> | 'loading'; hasStats: (name: string) => boolean; onVar: (name: string) => void}) {
   const [all, setAll] = useState(false);
   const vars = all ? e.vars : e.vars.slice(0, 4);
   return (
-    <div className={e.status === 'missed' ? 'opacity-50' : ''}>
+    <div className={e.status === 'missed' ? 'opacity-60' : ''}>
       <div className="text-xs font-semibold flex gap-1 items-baseline">
-        <span className={e.status === 'met' ? 'text-emerald-600' : e.status === 'partial' ? 'text-amber-600' : ''}>{e.status === 'missed' ? '✕' : '✓'}</span>
-        <span className="opacity-70">{LINE[line.type].short}</span>
-        <span className="truncate">{lineValueText(line, tree)}</span>
+        <span className={e.status === 'met' ? 'text-emerald-600' : e.status === 'ai' ? 'text-violet-600' : e.status === 'partial' ? 'text-amber-600' : ''}>{e.status === 'missed' ? '✕' : e.status === 'ai' ? '✦' : '✓'}</span>
+        <span className="opacity-70">{active.short}</span>
+        <span className="truncate">{active.text}</span>
+        {e.status === 'ai' && <span className="font-normal text-violet-600 shrink-0">only through iCARE-AI</span>}
       </div>
-      {e.status === 'missed' && <div className="text-xs opacity-70 pl-3">No match</div>}
-      {e.meta.slice(0, 3).map((m, i) => (
+      {e.status === 'missed' && e.reason && <div className="text-xs opacity-80 pl-3">{e.reason}</div>}
+      {e.status !== 'missed' && e.meta.slice(0, 3).map((m, i) => (
         <div key={i} className="text-xs pl-3 leading-snug"><span className="opacity-60">{m.label}:</span> {m.term ? <Hl text={m.text} term={m.term} /> : m.text}</div>
       ))}
       {vars.map(v => {
-        const hasStats = stats instanceof Set && stats.has(v.name.toLowerCase().trim());
+        const st = hasStats(v.name);
+        const unmapped = isUnmapped(c, v.name);
+        const mark = v.how ? HOW_MARK[v.how] : undefined;
         return (
-          <div key={v.name} className="flex items-center gap-1.5 pl-3 text-xs leading-snug group">
-            <code className="font-mono text-[11px] bg-base-200 rounded px-1 truncate max-w-[40%]" title={v.name}>{v.name}</code>
-            <span className="truncate flex-1" title={v.label}><Hl text={v.label} term={v.phrase} /></span>
+          <div key={v.name} className="flex items-center gap-1.5 pl-3 text-xs leading-snug">
+            {mark && <span className={`shrink-0 ${v.how === 'ai' ? 'text-violet-600' : 'opacity-60'}`} title={v.why || (v.how === 'ai' ? `found through iCARE-AI's term “${v.phrase}”` : '')}>{mark}</span>}
+            <code className="font-mono text-[11px] bg-base-200 rounded px-1 truncate max-w-[38%]" title={v.name}>{v.name}</code>
+            <span className="truncate flex-1" title={`${v.label}${v.why ? `\nMatched because ${v.why}` : ''}`}><Hl text={v.label} term={v.phrase} /></span>
+            {unmapped && <span className="shrink-0 opacity-60 underline decoration-dotted" title="This variable has no standard concept, so it was found by its label only">no concept</span>}
             {v.visitLabel && v.visitLabel !== '–' && <span className="opacity-50 shrink-0">{v.visitLabel}</span>}
-            <button type="button" onClick={() => onVar(v.name)} className={`btn btn-ghost btn-xs px-1 min-h-0 h-5 shrink-0 ${hasStats ? 'text-primary' : 'opacity-60'}`}
-                    aria-label={hasStats ? `Summary statistics of ${v.name}` : `Details of ${v.name}`} title={hasStats ? 'Summary statistics' : stats === 'loading' ? 'Checking for statistics… (details for now)' : 'Variable details'}>
-              {hasStats ? <BarChart2 size={13} /> : <Info size={13} />}
+            <button type="button" onClick={() => onVar(v.name)} className={`btn btn-ghost btn-xs px-1 min-h-0 h-5 shrink-0 ${st ? 'text-primary' : 'opacity-60'}`}
+                    aria-label={st ? `Summary statistics of ${v.name}` : `Details of ${v.name} (no statistics)`}
+                    title={st ? 'Summary statistics' : stats === 'loading' ? 'Checking for statistics… (details for now)' : c.eda_version ? 'No statistics for this variable: details' : 'This cohort has no statistics: details'}>
+              {st ? <BarChart2 size={13} /> : <Info size={13} />}
             </button>
           </div>
         );
@@ -616,13 +908,188 @@ function Matches({line, e, tree, stats, onVar}: {line: Line; e: LineEval; tree: 
 }
 
 const Hl = ({text, term}: {text: string; term: string}) => {
-  const words = term.toLowerCase().split(/\s+/).filter(Boolean);
-  const i = text.toLowerCase().indexOf(term.toLowerCase());
-  if (i >= 0) return <>{text.slice(0, i)}<mark className="bg-yellow-200 dark:bg-yellow-700 rounded px-0.5">{text.slice(i, i + term.length)}</mark>{text.slice(i + term.length)}</>;
-  const j = words.length ? text.toLowerCase().indexOf(words[0]) : -1;
-  if (j >= 0) return <>{text.slice(0, j)}<mark className="bg-yellow-200 dark:bg-yellow-700 rounded px-0.5">{text.slice(j, j + words[0].length)}</mark>{text.slice(j + words[0].length)}</>;
-  return <>{text}</>;
+  const mark = (i: number, len: number) => <>{text.slice(0, i)}<mark className="bg-yellow-200 dark:bg-yellow-700 rounded px-0.5">{text.slice(i, i + len)}</mark>{text.slice(i + len)}</>;
+  const i = term ? text.toLowerCase().indexOf(term.toLowerCase()) : -1;
+  if (i >= 0) return mark(i, term.length);
+  const w = wordsOf(term)[0];
+  const j = w ? text.toLowerCase().indexOf(w) : -1;
+  return j >= 0 ? mark(j, w.length) : <>{text}</>;
 };
+
+// --------------------------------------------------------- shortlist
+
+function ShortlistTray({ids, onRemove, onClear, onCompare, onDcr}: {ids: string[]; onRemove: (id: string) => void; onClear: () => void; onCompare: () => void; onDcr: () => void}) {
+  return (
+    <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-30 bg-base-100 border border-base-300 shadow-xl rounded-2xl px-4 py-3 flex flex-wrap items-center gap-3 max-w-[min(64rem,95vw)]" role="region" aria-label="Shortlist">
+      <span className="text-sm font-semibold flex items-center gap-1"><Star size={15} className="text-amber-500" fill="currentColor" /> Shortlist</span>
+      <div className="flex flex-wrap gap-1">
+        {ids.map(id => (
+          <span key={id} className="badge gap-1">{id}<button type="button" aria-label={`Remove ${id} from the shortlist`} onClick={() => onRemove(id)}><X size={11} /></button></span>
+        ))}
+      </div>
+      <div className="flex items-center gap-2 ml-auto">
+        <button type="button" className="btn btn-sm btn-primary gap-1" disabled={ids.length < 2} onClick={onCompare} title={ids.length < 2 ? 'Shortlist at least two cohorts to compare them' : 'Compare side by side'}><Columns size={14} /> Compare {ids.length}</button>
+        <button type="button" className="btn btn-sm" onClick={onDcr} title="Add the shortlisted cohorts (their matching variables, or all when there are no criteria) to the data clean room">Add to data clean room</button>
+        <button type="button" className="btn btn-sm btn-ghost" onClick={onClear}>Clear</button>
+      </div>
+    </div>
+  );
+}
+
+function CompareView({rows, actives, hasStats, onVar, onClose, onOpen, onRemove}: {
+  rows: Result[]; actives: Active[]; hasStats: (cohortId: string, name: string) => boolean; onVar: (cohortId: string, name: string) => void;
+  onClose: () => void; onOpen: (id: string) => void; onRemove: (id: string) => void;
+}) {
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
+    document.addEventListener('keydown', key);
+    return () => document.removeEventListener('keydown', key);
+  }, [onClose]);
+  const meta: [string, (c: Cohort) => React.ReactNode][] = [
+    ['Institution', c => c.institution],
+    ['Design', c => c.study_design || '—'],
+    ['Participants', c => { const n = participants(c); return n ? fmt(n) : '—'; }],
+    ['Study period', c => `${c.study_start || '?'} – ${c.study_end || (String(c.study_ongoing).toLowerCase().startsWith('y') ? 'ongoing' : '?')}`],
+    ['Location', c => c.population_location || '—'],
+    ['Sex', c => <SexDonut male={c.male_percentage} female={c.female_percentage} />],
+    ['Age', c => <AgeScale raw={c.age_group_inclusion} />],
+    ['Morbidity (ICD-10)', c => Array.from(new Set(cohortIcd10Entries(c).map(e => e.term))).join(', ') || c.morbidity || '—'],
+    ['Data dictionary', c => { const n = Object.keys(c.variables || {}).length; return n ? `${fmt(n)} variables, ${Math.round((1 - unmappedShare(c)) * 100)}% mapped` : 'none uploaded'; }],
+    ['Statistics', c => c.eda_version ? `variable profiling ${c.eda_version}${c.eda_updated_at ? ` (${isoToDmy(c.eda_updated_at)})` : ''}` : 'none'],
+    ['Shuffled sample', c => c.shuffled_sample_generated_at ? isoToDmy(c.shuffled_sample_generated_at) : 'none'],
+    ['Primary outcome', c => c.primary_outcome_spec || '—'],
+    ['Contact', c => <span>{c.pi || c.administrator ? <>PI: {c.pi || c.administrator}<br /></> : null}{c.data_provider || c.study_contact_person ? <>Data: {c.data_provider || c.study_contact_person}{(c.data_provider_email || c.study_contact_person_email) && <> (<a className="link" href={`mailto:${c.data_provider_email || c.study_contact_person_email}`}>{c.data_provider_email || c.study_contact_person_email}</a>)</>}</> : null}{!c.pi && !c.administrator && !c.data_provider && !c.study_contact_person ? 'not given' : null}</span>],
+  ];
+  return (
+    <div className="fixed inset-0 z-40 bg-black/40 flex items-start justify-center p-4 md:p-8" onClick={onClose}>
+      <div role="dialog" aria-modal="true" aria-label="Compare the shortlisted cohorts" className="bg-base-100 rounded-2xl shadow-2xl w-full max-w-[110rem] max-h-full flex flex-col overflow-hidden" onClick={e => e.stopPropagation()}>
+        <header className="flex items-center gap-4 px-6 py-4 border-b border-base-300">
+          <h2 className="text-xl font-semibold">Compare {rows.length} cohorts</h2>
+          {rows.length > 5 && <span className="text-xs opacity-60">Comparisons read best with five or fewer.</span>}
+          <button type="button" className="btn btn-sm btn-circle ml-auto" aria-label="Close" onClick={onClose}>✕</button>
+        </header>
+        <div className="overflow-auto">
+          <table className="table table-sm align-top">
+            <thead className="sticky top-0 bg-base-100 z-10">
+              <tr>
+                <th className="w-44" />
+                {rows.map(r => (
+                  <th key={r.c.cohort_id} className="min-w-[16rem] align-top">
+                    <div className="flex items-start gap-2">
+                      <button type="button" className="text-base font-semibold link link-hover text-left" onClick={() => onOpen(r.c.cohort_id)}>{r.c.cohort_id}</button>
+                      <button type="button" className="btn btn-ghost btn-xs btn-circle ml-auto" aria-label={`Remove ${r.c.cohort_id} from the comparison and shortlist`} onClick={() => onRemove(r.c.cohort_id)}><X size={12} /></button>
+                    </div>
+                    {actives.length > 0 && <div className="flex gap-0.5 mt-1">{actives.map(a => <span key={a.id} className={`w-5 h-1.5 rounded-full ${STATUS_CLS[r.evals[a.id].status]}`} />)}</div>}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {actives.map(a => (
+                <tr key={a.id} className="bg-base-200/40">
+                  <th className="font-medium text-xs">{a.short}<div className="font-normal opacity-70">{a.text}</div></th>
+                  {rows.map(r => {
+                    const e = r.evals[a.id];
+                    return (
+                      <td key={r.c.cohort_id} className="text-xs">
+                        <div className={`font-semibold ${e.status === 'met' ? 'text-emerald-600' : e.status === 'ai' ? 'text-violet-600' : e.status === 'partial' ? 'text-amber-600' : 'opacity-60'}`}>{STATUS_WORD[e.status]}</div>
+                        {e.status === 'missed' && e.reason && <div className="opacity-70">{e.reason}</div>}
+                        {e.meta.slice(0, 2).map((m, i) => <div key={i} className="opacity-80">{m.text}</div>)}
+                        {e.vars.slice(0, 6).map(v => {
+                          const vv = r.c.variables?.[v.name];
+                          return (
+                            <button key={v.name} type="button" className="block text-left hover:underline" onClick={() => onVar(r.c.cohort_id, v.name)} title={v.why || v.label}>
+                              {v.how && HOW_MARK[v.how] ? `${HOW_MARK[v.how]} ` : ''}<code className="font-mono">{v.name}</code> {v.visitLabel !== '–' ? v.visitLabel : ''}
+                              <span className="opacity-60">{vv?.units ? ` · ${vv.units}` : ''}{vv?.count ? ` · n=${fmt(Number(vv.count))}` : ''}</span>
+                              {hasStats(r.c.cohort_id, v.name) && <BarChart2 size={11} className="inline ml-1 text-primary" />}
+                            </button>
+                          );
+                        })}
+                        {e.vars.length > 6 && <div className="opacity-60">+{e.vars.length - 6} more</div>}
+                      </td>
+                    );
+                  })}
+                </tr>
+              ))}
+              {actives.length > 0 && (
+                <tr>
+                  <th className="font-medium text-xs">Participants with all selected measures</th>
+                  {rows.map(r => { const b = participantsBound(r, actives); return <td key={r.c.cohort_id} className="text-xs">{b ? `at most ${fmt(b.value)}` : '—'}</td>; })}
+                </tr>
+              )}
+              {meta.map(([label, f]) => (
+                <tr key={label}>
+                  <th className="font-medium text-xs">{label}</th>
+                  {rows.map(r => <td key={r.c.cohort_id} className="text-xs">{f(r.c)}</td>)}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <footer className="px-6 py-3 border-t border-base-300 text-xs opacity-70">
+          Data access goes through the data clean room: add the shortlist from the tray, then use “Create a Data Clean Room” at the top. <Link className="link" href="/dcrs">My DCRs</Link>
+        </footer>
+      </div>
+    </div>
+  );
+}
+
+// ------------------------------------------------- sex and age glyphs
+
+function SexDonut({male, female}: {male: number | null; female: number | null}) {
+  if (male == null && female == null) return <span className="text-xs opacity-50">Sex not reported</span>;
+  const m = male ?? Math.max(0, 100 - (female || 0)), f = female ?? Math.max(0, 100 - m);
+  const total = m + f || 1;
+  const R = 30, r = 15, cx = 32, cy = 32;
+  const pt = (a: number, rad: number) => [cx + rad * Math.sin(a), cy - rad * Math.cos(a)];
+  const arc = (a0: number, a1: number) => {
+    if (a1 - a0 >= 2 * Math.PI - 1e-6) a1 = a0 + 2 * Math.PI - 1e-4;
+    const large = a1 - a0 > Math.PI ? 1 : 0;
+    const [x0, y0] = pt(a0, R), [x1, y1] = pt(a1, R), [x2, y2] = pt(a1, r), [x3, y3] = pt(a0, r);
+    return `M${x0},${y0} A${R},${R} 0 ${large} 1 ${x1},${y1} L${x2},${y2} A${r},${r} 0 ${large} 0 ${x3},${y3} Z`;
+  };
+  const am = (m / total) * 2 * Math.PI;
+  return (
+    <div className="flex items-center gap-2" title={`Male ${m}% · Female ${f}%`}>
+      <svg width={64} height={64} viewBox="0 0 64 64" role="img" aria-label={`Male ${m}%, female ${f}%`}>
+        {m > 0 && <path d={arc(0, am)} fill="#60a5fa" />}
+        {f > 0 && <path d={arc(am, 2 * Math.PI)} fill="#f472b6" />}
+        <text x={32} y={30} fontSize={9} textAnchor="middle" fill="#2563eb" fontWeight={700}>♂{Math.round(m)}</text>
+        <text x={32} y={41} fontSize={9} textAnchor="middle" fill="#db2777" fontWeight={700}>♀{Math.round(f)}</text>
+      </svg>
+      <div className="text-xs leading-tight">
+        <div><span className="inline-block w-2 h-2 rounded-full mr-1" style={{background: '#60a5fa'}} />Male <b>{m}%</b></div>
+        <div><span className="inline-block w-2 h-2 rounded-full mr-1" style={{background: '#f472b6'}} />Female <b>{f}%</b></div>
+      </div>
+    </div>
+  );
+}
+
+function AgeScale({raw}: {raw?: string | null}) {
+  const p = parseAgeRange(raw);
+  if (!p || (p.min === undefined && p.max === undefined)) return <span className="text-xs opacity-50">Age not reported</span>;
+  const W = 200, H = 46, L = 8, Rr = W - 8;
+  const x = (a: number) => L + (Math.max(0, Math.min(100, a)) / 100) * (Rr - L);
+  const x1 = p.min !== undefined ? x(p.min) : L, x2 = p.max !== undefined ? x(p.max) : Rr;
+  const fmtA = (a: number) => String(Math.round(a));
+  return (
+    <div className="flex flex-col" title={`Age inclusion: ${raw}`}>
+      <span className="text-[10px] opacity-60 leading-none">Age</span>
+      <svg width={W} height={H} viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`Ages ${p.min !== undefined ? fmtA(p.min) : 'any'} to ${p.max !== undefined ? fmtA(p.max) : 'any'}`}>
+        <line x1={L} x2={Rr} y1={26} y2={26} stroke="currentColor" strokeOpacity={0.2} strokeWidth={2} />
+        {[0, 20, 40, 60, 80, 100].map(t => (
+          <g key={t}><line x1={x(t)} x2={x(t)} y1={23} y2={29} stroke="currentColor" strokeOpacity={0.3} /><text x={x(t)} y={41} fontSize={8} textAnchor="middle" fill="currentColor" opacity={0.5}>{t}</text></g>
+        ))}
+        <line x1={x1} x2={x2} y1={26} y2={26} stroke="#2563eb" strokeWidth={6} opacity={0.85} />
+        {p.min !== undefined && <><line x1={x1} x2={x1} y1={18} y2={34} stroke="#1e3a8a" strokeWidth={2} /><text x={x1} y={13} fontSize={10} fontWeight={600} textAnchor="middle" fill="currentColor">{fmtA(p.min)}</text></>}
+        {p.max !== undefined && <><line x1={x2} x2={x2} y1={18} y2={34} stroke="#1e3a8a" strokeWidth={2} /><text x={x2} y={13} fontSize={10} fontWeight={600} textAnchor="middle" fill="currentColor">{fmtA(p.max)}</text></>}
+        {p.min === undefined && <text x={x1 + 2} y={13} fontSize={9} fill="currentColor" opacity={0.6}>up to</text>}
+        {p.max === undefined && <text x={x2 - 2} y={13} fontSize={9} textAnchor="end" fill="currentColor" opacity={0.6}>and older</text>}
+        {p.median !== undefined && <circle cx={x(p.median)} cy={26} r={4} fill="#1e3a8a" stroke="white" strokeWidth={1.5} />}
+      </svg>
+    </div>
+  );
+}
 
 // --------------------------------------------------------- variable detail
 
@@ -630,7 +1097,7 @@ function VariableDetail({cohortId, name, v, onClose}: {cohortId: string; name: s
   const rows: [string, any][] = [
     ['Label', v.var_label], ['Kind', variableKind(v)], ['Type', v.var_type], ['Units', v.units], ['Min / max', v.min || v.max ? `${v.min ?? '?'} – ${v.max ?? '?'}` : ''],
     ['Values', v.count != null ? `${fmt(v.count)} recorded${v.na ? `, ${fmt(v.na)} missing` : ''}` : ''], ['Visit', v.visit_concept_name || v.visits],
-    ['Concept', v.concept_name ? `${v.concept_name}${v.concept_code ? ` (${v.concept_code})` : ''}` : ''], ['OMOP domain', v.omop_domain], ['Definition', v.definition], ['Formula', v.formula],
+    ['Concept', v.concept_name ? `${v.concept_name}${v.concept_code ? ` (${v.concept_code})` : ''}` : 'not mapped to a standard concept'], ['OMOP domain', v.omop_domain], ['Definition', v.definition], ['Formula', v.formula],
   ];
   return (
     <div className="modal modal-open" onClick={onClose}>
@@ -659,13 +1126,60 @@ function VariableDetail({cohortId, name, v, onClose}: {cohortId: string; name: s
 
 // ------------------------------------------------------------- overlay
 
-function StudyOverlay({r, lines, tree, onClose, onVar, stats}: {r: Result; lines: Line[]; tree: Icd10Tree; onClose: () => void; onVar: (name: string) => void; stats?: Set<string> | 'loading'}) {
+const has = (x: unknown) => x !== undefined && x !== null && String(x).trim() !== '' && String(x).trim().toLowerCase() !== 'not applicable';
+
+/** A titled block of the overview; rendered only when it has content. Blocks
+ * flow into two balanced columns (CSS columns), so neither side stays empty. */
+function Section({title, children}: {title: string; children: React.ReactNode}) {
+  return (
+    <section className="break-inside-avoid mb-6">
+      <h3 className="text-xs font-semibold uppercase tracking-wide opacity-60 mb-1.5">{title}</h3>
+      <div className="text-sm">{children}</div>
+    </section>
+  );
+}
+
+function Fields({c, fields}: {c: Cohort; fields: [keyof Cohort, string][]}) {
+  const rows = fields.filter(([f]) => has(c[f]));
+  if (!rows.length) return null;
+  return (
+    <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
+      {rows.map(([f, label]) => (
+        <React.Fragment key={String(f)}><dt className="opacity-60">{label}</dt><dd className="whitespace-pre-line">{String(c[f]).split(';').map(x => x.trim()).filter(Boolean).join('\n')}</dd></React.Fragment>
+      ))}
+    </dl>
+  );
+}
+
+const INCLUSION: [keyof Cohort, string][] = [
+  ['health_status_inclusion', 'Health status'], ['clinically_relevant_exposure_inclusion', 'Exposure'], ['age_group_inclusion', 'Age'],
+  ['sex_inclusion', 'Sex'], ['bmi_range_inclusion', 'BMI'], ['use_of_medication_inclusion', 'Medication'], ['ethnicity_inclusion', 'Ethnicity'],
+  ['hospital_patient_inclusion', 'Hospital patients'], ['family_status_inclusion', 'Family status'],
+];
+const EXCLUSION: [keyof Cohort, string][] = [
+  ['health_status_exclusion', 'Health status'], ['clinically_relevant_exposure_exclusion', 'Exposure'], ['bmi_range_exclusion', 'BMI'],
+  ['limited_life_expectancy_exclusion', 'Life expectancy'], ['need_for_surgery_exclusion', 'Need for surgery'], ['surgical_procedure_history_exclusion', 'Surgical history'],
+];
+const POPULATION: [keyof Cohort, string][] = [
+  ['study_type', 'Study type'], ['study_population', 'Population'], ['study_participants', 'Participants'], ['race_ethnicity', 'Race / ethnicity'],
+  ['enrolled_with_diabetes', 'Enrolled with diabetes'], ['enrolled_with_cvd', 'Enrolled with CVD'], ['part_of_study', 'Part of'],
+];
+const DATA: [keyof Cohort, string][] = [
+  ['data_collection_frequency', 'Data collection'], ['dataset_format', 'Dataset format'], ['coding_system', 'Coding system'],
+  ['language', 'Language'], ['anonymisation_technique', 'Anonymisation'], ['available_data_types', 'Data types'],
+];
+
+function StudyOverlay({r, actives, onClose, onVar, hasStats}: {r: Result; actives: Active[]; onClose: () => void; onVar: (name: string) => void; hasStats: (name: string) => boolean}) {
   const c = r.c;
-  const [tab, setTab] = useState<'overview' | 'variables' | 'analyses'>('overview');
+  const nVars = Object.keys(c.variables || {}).length;
+  const [tab, setTab] = useState<'overview' | 'variables'>('overview');
+  const [q, setQ] = useState('');
   const [domains, setDomains] = useState<Set<string>>(new Set());
   const [types, setTypes] = useState<Set<string>>(new Set());
   const [cats, setCats] = useState<Set<string>>(new Set());
   const [visits, setVisits] = useState<Set<string>>(new Set());
+  const resetFilters = () => { setDomains(new Set()); setTypes(new Set()); setCats(new Set()); setVisits(new Set()); };
+  const filtering = q.trim() !== '' || domains.size + types.size + cats.size + visits.size > 0;
   useEffect(() => {
     const key = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
     document.addEventListener('keydown', key);
@@ -673,6 +1187,16 @@ function StudyOverlay({r, lines, tree, onClose, onVar, stats}: {r: Result; lines
     return () => { document.removeEventListener('keydown', key); document.body.style.overflow = prev; };
   }, [onClose]);
   const icd = cohortIcd10Entries(c);
+  const bound = actives.length ? participantsBound(r, actives) : null;
+  const n = participants(c);
+  const terms = q.trim().split(/\s+/).filter(Boolean);
+  const facts: [string, React.ReactNode][] = [
+    ['Design', c.study_design || '—'],
+    ['Participants', n ? fmt(n) : '—'],
+    ['Study period', `${c.study_start || '?'} – ${c.study_end || (String(c.study_ongoing).toLowerCase().startsWith('y') ? 'ongoing' : '?')}`],
+    ['Location', c.population_location || '—'],
+    ['Data dictionary', nVars ? `${fmt(nVars)} variables, ${Math.round((1 - unmappedShare(c)) * 100)}% mapped` : 'not uploaded'],
+  ];
   return (
     <div className="fixed inset-0 z-40 bg-black/40 flex items-start justify-center p-4 md:p-10" onClick={onClose}>
       <div role="dialog" aria-modal="true" aria-label={c.cohort_id} className="bg-base-100 rounded-2xl shadow-2xl w-full max-w-6xl max-h-full flex flex-col overflow-hidden" onClick={e => e.stopPropagation()}>
@@ -683,45 +1207,92 @@ function StudyOverlay({r, lines, tree, onClose, onVar, stats}: {r: Result; lines
           </div>
           <div className="tabs tabs-boxed ml-auto">
             <button type="button" className={`tab ${tab === 'overview' ? 'tab-active' : ''}`} onClick={() => setTab('overview')}>Overview</button>
-            <button type="button" className={`tab ${tab === 'variables' ? 'tab-active' : ''}`} onClick={() => setTab('variables')}>Variables ({Object.keys(c.variables || {}).length})</button>
-            {c.eda_version && <button type="button" className={`tab ${tab === 'analyses' ? 'tab-active' : ''}`} onClick={() => setTab('analyses')}>Profiling</button>}
+            <button type="button" className={`tab ${tab === 'variables' ? 'tab-active' : ''}`} onClick={() => setTab('variables')}>Variables ({fmt(nVars)})</button>
           </div>
           <button type="button" className="btn btn-sm btn-circle" aria-label="Close" onClick={onClose}>✕</button>
         </header>
-        <div className="overflow-y-auto px-6 py-5">
-          {tab === 'overview' && (
-            <div className="grid md:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)] gap-8">
-              <div className="flex flex-col gap-4">
-                {lines.length > 0 && (
-                  <div>
-                    <h3 className="font-semibold mb-2">{r.perfect ? 'Matches every line' : `Matches ${r.met} of ${lines.length} lines`}</h3>
-                    <div className="flex flex-col gap-2 text-sm">{lines.map(l => <Matches key={l.id} line={l} e={r.evals[l.id]} tree={tree} stats={stats} onVar={onVar} />)}</div>
-                  </div>
-                )}
-                {icd.length > 0 && (
-                  <div>
-                    <h3 className="font-semibold mb-1">Morbidity (ICD-10)</h3>
-                    <div className="flex flex-wrap gap-1">{icd.map(e => <span key={e.key} className="badge badge-sm bg-amber-100 text-amber-800 border-amber-200">{e.term}{e.code ? ` · ${e.code}` : ''}</span>)}</div>
-                  </div>
-                )}
-                <div className="text-xs opacity-60">
-                  Dictionary updated {isoToDmy(c.dictionary_updated_at) || 'not available'}{c.eda_updated_at ? ` · profiling ${isoToDmy(c.eda_updated_at)}` : ''}{c.shuffled_sample_generated_at ? ` · shuffled sample ${isoToDmy(c.shuffled_sample_generated_at)}` : ''}
+
+        {tab === 'overview' && (
+          <div className="overflow-y-auto px-6 py-5">
+            {/* Key facts, across the full width */}
+            <div className="grid gap-3 mb-6" style={{gridTemplateColumns: 'repeat(auto-fill, minmax(11rem, 1fr))'}}>
+              {facts.map(([label, value]) => (
+                <div key={label} className="rounded-xl bg-base-200 px-3 py-2">
+                  <div className="text-[11px] opacity-60">{label}</div>
+                  <div className="text-sm font-medium leading-snug">{value}</div>
                 </div>
-              </div>
-              <dl className="grid grid-cols-[auto_1fr] gap-x-5 gap-y-1.5 text-sm">
-                {META.filter(([f]) => c[f] && String(c[f]).trim()).map(([f, label]) => (
-                  <React.Fragment key={String(f)}><dt className="opacity-60">{label}</dt><dd className="whitespace-pre-line">{String(c[f])}</dd></React.Fragment>
-                ))}
-              </dl>
+              ))}
+              <div className="rounded-xl bg-base-200 px-3 py-2 flex items-center"><SexDonut male={c.male_percentage} female={c.female_percentage} /></div>
+              <div className="rounded-xl bg-base-200 px-3 py-2 flex items-center"><AgeScale raw={c.age_group_inclusion} /></div>
             </div>
-          )}
-          {tab === 'variables' && (
-            <VariablesList cohortId={c.cohort_id} selectedOMOPDomains={domains} selectedDataTypes={types} selectedCategoryTypes={cats} selectedVisitTypes={visits}
-                           onOMOPDomainsChange={setDomains} onDataTypesChange={setTypes} onCategoryTypesChange={setCats} onVisitTypesChange={setVisits}
-                           onResetFilters={() => { setDomains(new Set()); setTypes(new Set()); setCats(new Set()); setVisits(new Set()); }} />
-          )}
-          {tab === 'analyses' && <EdaDashboard cohortId={c.cohort_id} />}
-        </div>
+
+            <div className="md:columns-2 gap-10">
+              {actives.length > 0 && (
+                <Section title={r.band === 'full' ? 'Meets every criterion' : `Meets ${r.met} of ${actives.length} criteria`}>
+                  {bound && <p className="mb-2"><b>At most {fmt(bound.value)}</b> participants can have {bound.parts.length > 1 ? `all ${bound.parts.length} selected measures` : 'the selected measure'} recorded.</p>}
+                  <div className="flex flex-col gap-2">{actives.map(a => <Matches key={a.id} active={a} e={r.evals[a.id]} c={c} hasStats={hasStats} onVar={onVar} />)}</div>
+                </Section>
+              )}
+              {(icd.length > 0 || has(c.morbidity)) && (
+                <Section title="Morbidity">
+                  {has(c.morbidity) && <p className="mb-1.5">{c.morbidity}</p>}
+                  <div className="flex flex-wrap gap-1">{icd.map(e => <span key={e.key} className="badge badge-sm bg-amber-100 text-amber-800 border-amber-200">{e.term}{e.code ? ` · ${e.code}` : ''}</span>)}</div>
+                </Section>
+              )}
+              {has(c.study_objective) && <Section title="Objective"><p className="leading-relaxed">{c.study_objective}</p></Section>}
+              {(has(c.primary_outcome_spec) || has(c.secondary_outcome_spec)) && (
+                <Section title="Outcomes"><Fields c={c} fields={[['primary_outcome_spec', 'Primary'], ['secondary_outcome_spec', 'Secondary']]} /></Section>
+              )}
+              {(has(c.interventions) || has(c.comparator)) && (
+                <Section title="Interventions"><Fields c={c} fields={[['interventions', 'Intervention'], ['comparator', 'Comparator']]} /></Section>
+              )}
+              {INCLUSION.some(([f]) => has(c[f])) && <Section title="Inclusion criteria"><Fields c={c} fields={INCLUSION} /></Section>}
+              {EXCLUSION.some(([f]) => has(c[f])) && <Section title="Exclusion criteria"><Fields c={c} fields={EXCLUSION} /></Section>}
+              {POPULATION.some(([f]) => has(c[f])) && <Section title="Population"><Fields c={c} fields={POPULATION} /></Section>}
+              {DATA.some(([f]) => has(c[f])) && <Section title="Data collection"><Fields c={c} fields={DATA} /></Section>}
+              <Section title="Contacts">
+                <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
+                  {(c.pi || c.administrator) && <><dt className="opacity-60">PI</dt><dd>{c.pi || c.administrator}{(c.pi_email || c.administrator_email) && <> · <a className="link" href={`mailto:${c.pi_email || c.administrator_email}`}>{c.pi_email || c.administrator_email}</a></>}</dd></>}
+                  {(c.data_provider || c.study_contact_person) && <><dt className="opacity-60">Data provider</dt><dd>{c.data_provider || c.study_contact_person}{(c.data_provider_email || c.study_contact_person_email) && <> · <a className="link" href={`mailto:${c.data_provider_email || c.study_contact_person_email}`}>{c.data_provider_email || c.study_contact_person_email}</a></>}</dd></>}
+                  {!(c.pi || c.administrator || c.data_provider || c.study_contact_person) && <dd className="opacity-60 col-span-2">No contact given</dd>}
+                </dl>
+              </Section>
+              <Section title="Files">
+                <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
+                  <dt className="opacity-60">Data dictionary</dt><dd>{c.dictionary_updated_at ? `updated ${isoToDmy(c.dictionary_updated_at)}` : nVars ? 'date not available' : 'not uploaded'}</dd>
+                  <dt className="opacity-60">Variable profiling</dt><dd>{c.eda_version ? `${c.eda_version}${c.eda_updated_at ? `, ${isoToDmy(c.eda_updated_at)}` : ''}` : 'none'}</dd>
+                  <dt className="opacity-60">Shuffled sample</dt><dd>{c.shuffled_sample_generated_at ? isoToDmy(c.shuffled_sample_generated_at) : 'none'}</dd>
+                </dl>
+              </Section>
+              {(c.references || []).length > 0 && (
+                <Section title="References">
+                  <ul className="flex flex-col gap-0.5">{(c.references || []).map(ref => <li key={ref} className="truncate"><a className="link" href={ref} target="_blank" rel="noopener noreferrer">{ref}</a></li>)}</ul>
+                </Section>
+              )}
+            </div>
+          </div>
+        )}
+
+        {tab === 'variables' && (
+          <div className="flex flex-col min-h-0 flex-1">
+            <div className="flex items-center gap-2 px-6 py-3 border-b border-base-300 bg-base-100">
+              <input autoFocus className="input input-bordered input-sm flex-1" placeholder="Search the variables: name, label, concept or category"
+                     value={q} onChange={e => setQ(e.target.value)} aria-label="Search the variables" disabled={!nVars} />
+              <button type="button" className="btn btn-sm" disabled={!filtering} onClick={() => { setQ(''); resetFilters(); }} title="Clear the search and every filter">Clear</button>
+            </div>
+            <div className="overflow-y-auto px-6 py-4">
+              {nVars ? (
+                <VariablesList cohortId={c.cohort_id}
+                               searchFilters={{searchQuery: q, searchMode: 'and', searchTerms: terms, searchScope: 'variables'}}
+                               selectedOMOPDomains={domains} selectedDataTypes={types} selectedCategoryTypes={cats} selectedVisitTypes={visits}
+                               onOMOPDomainsChange={setDomains} onDataTypesChange={setTypes} onCategoryTypesChange={setCats} onVisitTypesChange={setVisits}
+                               onResetFilters={resetFilters} />
+              ) : (
+                <p className="opacity-60 text-sm">This cohort has no data dictionary uploaded yet, so there are no variables to show.</p>
+              )}
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
