@@ -35,12 +35,12 @@ import {Cohort, Variable} from '@/types';
 import {buildIcd10Tree, cohortIcd10Entries, cohortMatchesIcd10, Icd10Node, Icd10Tree} from '@/components/Icd10FilterTree';
 import {COUNTRIES, DESIGN_LABEL, DesignKey, EXAMPLE_QUERIES, ParseResult, designOf, parseQuery, participants, yearOf} from '@/components/explore-lab/criteria';
 import {DomainKey, Exclusions, NO_EXCLUSIONS, Phrase, PhraseHit, fetchExclusions, phraseVocabulary} from '@/components/explore-lab/phrases';
-import {AiResult, extraTerms, overlap, runAi} from '@/components/explore-lab/aiExpand';
+import {AiResult, extraTerms, mergeAi, overlap, runAi} from '@/components/explore-lab/aiExpand';
 import {HierMap, fetchHierarchy} from '@/components/explore-lab/hierarchy';
 import {
   Active, CLOUD, Ctx, LINE, Line, LineEval, LineType, META, Result, SIZE_OPTIONS, Status, YEAR_OPTIONS,
   computeResults, countriesOf, evalLine, fmt, hierarchyTerms, isMet, isUnmapped, lineValueText, newLine, participantsBound,
-  sentenceOf, textActives, unmappedShare, valueLabel,
+  isGenericTerm, sentenceOf, textActives, unmappedShare, valueLabel,
 } from '@/components/explore-lab/sentenceEval';
 import VariableGraphModal from '@/components/VariableGraphModal';
 import VariablesList from '@/components/VariablesList';
@@ -54,6 +54,23 @@ const STATUS_WORD: Record<Status, string> = {met: 'matches', ai: 'matches only t
 
 interface CritCount { met: number; gain: number; aiAdds: Record<string, number>; }
 
+/** The AI terms per sentence line, without the dropped ones ("<line id>|<term>"). */
+function lineAiWithout(all: Record<string, string[]>, drop: Set<string>): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  Object.entries(all).forEach(([id, ts]) => { out[id] = ts.filter(t => !drop.has(`${id}|${t}`)); });
+  return out;
+}
+
+/** The active criteria: the filled sentence lines, or those read from the free text. */
+function buildActives(mode: 'criteria' | 'text', lines: Line[], tree: Icd10Tree, ctx: Ctx, parsed: ParseResult, removed: Set<string>,
+                      drop: Set<string>, lineAi: Record<string, string[]>): Active[] {
+  if (mode === 'text') return textActives(parsed, ctx, removed, drop, []);
+  return lines.filter(l => l.values.length).map(l => ({
+    id: l.id, short: LINE[l.type].short, text: lineValueText(l, tree), aiTerms: lineAi[l.id] || [], variableBased: !!CLOUD[l.type],
+    ev: (c: Cohort) => evalLine(c, l, ctx, lineAi[l.id] || []),
+  }));
+}
+
 export default function CohortsV5() {
   const {cohortsData, isLoading, dataCleanRoom, setDataCleanRoom} = useCohorts();
   const cohorts: Record<string, Cohort> = useMemo(() => cohortsData || {}, [cohortsData]);
@@ -65,7 +82,7 @@ export default function CohortsV5() {
   const [freeText, setFreeText] = useState('');
   const [removed, setRemoved] = useState<Set<string>>(new Set());
   const [rejected, setRejected] = useState<Set<string>>(new Set());
-  const [keywords, setKeywords] = useState<string[]>([]);
+  const [help, setHelp] = useState<Help | null>(null);
   const [adding, setAdding] = useState(false);
   const [aiOff, setAiOff] = useState(false);
   const [aiRes, setAiRes] = useState<{criteria: AiResult | null; text: AiResult | null}>({criteria: null, text: null});
@@ -109,9 +126,21 @@ export default function CohortsV5() {
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [question, aiOff, mode]);
-  const ai = aiOff || !question ? null : aiRes[mode];
+  const baseAi = aiOff || !question ? null : aiRes[mode];
+  // Free text: iCARE-AI's answer about the words the reader could not place,
+  // asked for with "Ask AI for help with them?", joins the expansion.
+  const helpAi = mode === 'text' && help && help.text === freeText ? help.res : null;
+  const ai = useMemo(() => (helpAi ? mergeAi(baseAi, helpAi) : baseAi), [baseAi, helpAi]);
+  const askHelp = (words: string[]) => {
+    const text = freeText;
+    setHelp({text, words, busy: true, res: null});
+    runAi(`${text}\n\nThe words "${words.join('", "')}" in this request could not be turned into search criteria. Which criteria do they stand for? Give one concept per criterion.`)
+      .then(res => setHelp(h => (h && h.text === text ? {...h, busy: false, res} : h)))
+      .catch(e => setHelp(h => (h && h.text === text ? {...h, busy: false, error: String(e?.message || e)} : h)));
+  };
 
-  // Criteria mode: each AI concept widens the criterion it overlaps most.
+  // Criteria mode: each AI concept widens the criterion it overlaps most, with
+  // neither the criterion's own words nor generic terms (numbers, "age"…).
   const lineAiAll = useMemo(() => {
     const out: Record<string, string[]> = {};
     if (!ai || mode !== 'criteria') return out;
@@ -124,20 +153,16 @@ export default function CohortsV5() {
       });
       if (best) {
         const b = best as Line;
-        out[b.id] = Array.from(new Set([...(out[b.id] || []), ...extraTerms(con, b.values.map(valueLabel))]));
+        out[b.id] = Array.from(new Set([...(out[b.id] || []), ...extraTerms(con, b.values.map(valueLabel)).filter(t => !isGenericTerm(t))]));
       }
     });
     return out;
   }, [ai, lines, mode]);
-  const lineAi = useMemo(() => {
-    const out: Record<string, string[]> = {};
-    Object.entries(lineAiAll).forEach(([id, ts]) => { out[id] = ts.filter(t => !rejected.has(`${id}|${t}`)); });
-    return out;
-  }, [lineAiAll, rejected]);
+  const lineAi1 = useMemo(() => lineAiWithout(lineAiAll, rejected), [lineAiAll, rejected]);
 
   // Concept hierarchy for the terms in play.
-  const hierTerms = useMemo(() => hierarchyTerms(mode, lines, parsed, lineAi, ai && mode === 'text' ? ai.concepts.flatMap(c => c.terms) : []),
-    [mode, lines, parsed, lineAi, ai]);
+  const hierTerms = useMemo(() => hierarchyTerms(mode, lines, parsed, lineAi1, ai && mode === 'text' ? ai.concepts.flatMap(c => c.terms) : []),
+    [mode, lines, parsed, lineAi1, ai]);
   useEffect(() => {
     if (hierAvailable === false) return;
     const missing = hierTerms.filter(t => !(t in hier));
@@ -152,15 +177,32 @@ export default function CohortsV5() {
   }, [hierTerms.join('|'), hierAvailable]);
 
   const ctx: Ctx = useMemo(() => ({tree, ai, hier}), [tree, ai, hier]);
-  const actives: Active[] = useMemo(() => mode === 'criteria'
-    ? lines.filter(l => l.values.length).map(l => ({
-      id: l.id, short: LINE[l.type].short, text: lineValueText(l, tree), aiTerms: lineAi[l.id],
-      variableBased: !!CLOUD[l.type],
-      ev: (c: Cohort) => evalLine(c, l, ctx, lineAi[l.id] || []),
-    }))
-    : textActives(parsed, ctx, removed, rejected, keywords), [mode, lines, tree, lineAi, ctx, parsed, removed, rejected, keywords]);
+  // Pass 1: every AI term the user kept.
+  const actives1: Active[] = useMemo(() => buildActives(mode, lines, tree, ctx, parsed, removed, rejected, lineAi1),
+    [mode, lines, tree, ctx, parsed, removed, rejected, lineAi1]);
+  const results1 = useMemo(() => computeResults(all, actives1), [all, actives1]);
+  // AI terms that would change no result are not used at all: a term counts when
+  // it makes some cohort meet its criterion (for a criterion only iCARE-AI
+  // found, when it finds something in some cohort).
+  const ineffective = useMemo(() => {
+    const out = new Set<string>();
+    actives1.forEach(a => (a.aiTerms || []).forEach(t => {
+      const n = a.kind === 'ai'
+        ? results1.filter(r => r.evals[a.id].vars.some(v => v.phrase === t) || r.evals[a.id].meta.some(m => m.term === t)).length
+        : results1.filter(r => r.evals[a.id].status === 'ai' && r.evals[a.id].vars.some(v => v.ai && v.phrase === t)).length;
+      if (!n) out.add(`${a.id}|${t}`);
+    }));
+    return out;
+  }, [actives1, results1]);
+  const dropped = useMemo(() => new Set([...Array.from(rejected), ...Array.from(ineffective)]), [rejected, ineffective]);
+  const lineAi = useMemo(() => (ineffective.size ? lineAiWithout(lineAiAll, dropped) : lineAi1), [ineffective, lineAiAll, dropped, lineAi1]);
+  // Pass 2: without them.
+  const actives: Active[] = useMemo(() => (ineffective.size ? buildActives(mode, lines, tree, ctx, parsed, removed, dropped, lineAi) : actives1),
+    [ineffective, mode, lines, tree, ctx, parsed, removed, dropped, lineAi, actives1]);
+  const results = useMemo(() => (actives === actives1 ? results1 : computeResults(all, actives)), [all, actives, actives1, results1]);
+  const leftOut = useMemo(() => Array.from(new Set(Array.from(ineffective).map(k => k.slice(k.indexOf('|') + 1)))), [ineffective]);
+  const userRejected = (id: string) => (lineAiAll[id] || []).filter(t => rejected.has(`${id}|${t}`)).length;
 
-  const results = useMemo(() => computeResults(all, actives), [all, actives]);
   const fullCount = results.filter(r => r.band === 'full').length;
   const critCounts = useMemo(() => {
     const per: Record<string, CritCount> = {};
@@ -251,7 +293,7 @@ export default function CohortsV5() {
                         </div>
                         <SentenceLine line={l} first={i === 0} cohorts={cohorts} tree={tree} exclusions={exclusions} onChange={setLine}
                                       count={critCounts[l.id]} nCohorts={all.length} hasOthers={actives.some(a => a.id !== l.id)}
-                                      aiTerms={lineAi[l.id] || []} rejectedCount={(lineAiAll[l.id] || []).length - (lineAi[l.id] || []).length}
+                                      aiTerms={lineAi[l.id] || []} rejectedCount={userRejected(l.id)}
                                       onReject={t => reject(l.id, t)} onRestore={() => restoreTerms(l.id)} pool={() => poolWithout(l.id)} />
                       </div>
                     ))}
@@ -282,10 +324,10 @@ export default function CohortsV5() {
                   </div>
                 </>
               ) : (
-                <FreeText text={freeText} setText={setFreeText} parsed={parsed} actives={actives} aiOff={aiOff} counts={critCounts} nCohorts={all.length}
+                <FreeText text={freeText} setText={setFreeText} parsed={parsed} actives={actives} counts={critCounts} nCohorts={all.length}
                           onRemove={id => change(() => setRemoved(prev => new Set(prev).add(id)))}
                           onRestore={() => setRemoved(new Set())} removedCount={removed.size}
-                          onKeyword={w => change(() => setKeywords(k => (k.includes(w) ? k : [...k, w])))}
+                          help={help && help.text === freeText ? help : null} onAskHelp={askHelp}
                           onReject={reject} />
               )}
 
@@ -298,7 +340,10 @@ export default function CohortsV5() {
                   <span className="opacity-70" aria-live="polite">
                     {aiState.busy ? '✦ iCARE-AI is looking for related terms…'
                       : aiState.error ? <span className="text-error">iCARE-AI is unavailable: {aiState.error}</span>
-                      : ai && aiAdded ? `✦ iCARE-AI added ${aiAdded} related term${aiAdded === 1 ? '' : 's'}; what only they find is marked ✦`
+                      : ai && (aiAdded || leftOut.length) ? <>
+                          {aiAdded ? `✦ iCARE-AI added ${aiAdded} related term${aiAdded === 1 ? '' : 's'}; what only they find is marked ✦` : '✦ iCARE-AI found nothing your criteria do not already find'}
+                          {leftOut.length > 0 && <span className="opacity-70" title={leftOut.join(', ')}> · left out {leftOut.length} suggestion{leftOut.length === 1 ? '' : 's'} that would change no result</span>}
+                        </>
                       : question ? ''
                       : mode === 'criteria' ? '✦ iCARE-AI proposes related terms for medication, measurement and keyword criteria'
                       : '✦ iCARE-AI proposes related terms for your description'}
@@ -319,7 +364,12 @@ export default function CohortsV5() {
       {/* Results */}
       <section className="max-w-[110rem] mx-auto px-6 pb-32">
         <div className="mb-2 text-sm" aria-live="polite">
-          {isLoading && !all.length ? <span className="opacity-60">Loading cohorts…</span> : actives.length === 0 ? (
+          {isLoading && !all.length ? (
+            <div className="flex flex-col items-center justify-center gap-3 py-20 opacity-70" role="status">
+              <span className="loading loading-spinner loading-lg text-primary" aria-hidden />
+              <span className="text-base">Loading cohorts…</span>
+            </div>
+          ) : actives.length === 0 ? (
             <span><b>{all.length}</b> cohorts. {mode === 'criteria' ? 'Fill in a criterion above to narrow them down.' : 'Describe what you need above to narrow them down.'}</span>
           ) : (
             <span><b>{fullCount}</b> {fullCount === 1 ? 'cohort meets' : 'cohorts meet'} every criterion, <b>{byBand('near').length}</b> miss one, <b>{byBand('some').length}</b> meet some.</span>
@@ -416,8 +466,8 @@ function AiTerms({terms, adds, onReject, rejectedCount, onRestore, className = '
     <div className={`flex flex-wrap items-center gap-1 text-xs ${className}`}>
       <span className="text-violet-600 dark:text-violet-400 font-medium" title="Related terms iCARE-AI added. What only they find is marked ✦ and counted apart.">✦ iCARE-AI also looks for</span>
       {terms.map(t => (
-        <span key={t} className="inline-flex items-center gap-1 rounded-full border border-violet-300 dark:border-violet-700 pl-2 pr-0.5" title={`${adds?.[t] ?? 0} cohort${adds?.[t] === 1 ? '' : 's'} match this criterion only through “${t}”`}>
-          {t}<span className="opacity-60 tabular-nums">+{adds?.[t] ?? 0}</span>
+        <span key={t} className="inline-flex items-center gap-1 rounded-full border border-violet-300 dark:border-violet-700 pl-2 pr-0.5" title={`${adds?.[t] ?? 0} cohort${adds?.[t] === 1 ? ' meets' : 's meet'} this criterion only through “${t}”`}>
+          {t}<span className="opacity-60 tabular-nums">adds {adds?.[t] ?? 0} cohort{adds?.[t] === 1 ? '' : 's'}</span>
           <button type="button" className="btn btn-ghost btn-xs btn-circle min-h-0 h-4 w-4" aria-label={`Stop looking for ${t}`} onClick={() => onReject(t)}><X size={10} /></button>
         </span>
       ))}
@@ -426,12 +476,15 @@ function AiTerms({terms, adds, onReject, rejectedCount, onRestore, className = '
   );
 }
 
-/** "12 cohorts meet this · without it, 3 more would match". */
+/** "12 of 62 cohorts meet it · removing it would add 3 full matches". */
 function CountLine({count, nCohorts, hasOthers}: {count?: CritCount; nCohorts: number; hasOthers: boolean}) {
   if (!count) return null;
   return (
-    <span className="text-xs opacity-60 tabular-nums" title="Cohorts meeting this criterion (incl. through iCARE-AI), and how many more would meet every criterion if it were removed">
-      {count.met} of {nCohorts} cohorts{hasOthers && <> · <span className={count.gain > 0 ? 'text-amber-700 dark:text-amber-400 opacity-100' : ''}>without it: +{count.gain}</span></>}
+    <span className="text-xs opacity-60 tabular-nums">
+      {count.met} of {nCohorts} cohorts meet it
+      {hasOthers && (count.gain > 0
+        ? <> · <span className="text-amber-700 dark:text-amber-400 opacity-100 font-medium" title="Cohorts that meet every other criterion but not this one">removing it would add {count.gain} full match{count.gain === 1 ? '' : 'es'}</span></>
+        : <> · removing it would not add full matches</>)}
     </span>
   );
 }
@@ -462,9 +515,47 @@ const HL: Record<string, string> = {
   age: 'var(--hl-age)', country: 'var(--hl-country)', text: 'var(--hl-text)', resource: 'var(--hl-resource)', ai: 'var(--hl-ai)',
 };
 
-function FreeText({text, setText, parsed, actives, aiOff, counts, nCohorts, onRemove, onRestore, removedCount, onKeyword, onReject}: {
-  text: string; setText: (t: string) => void; parsed: ParseResult; actives: Active[]; aiOff: boolean; counts: Record<string, CritCount>; nCohorts: number;
-  onRemove: (id: string) => void; onRestore: () => void; removedCount: number; onKeyword: (w: string) => void; onReject: (id: string, t: string) => void;
+interface Help { text: string; words: string[]; busy: boolean; res: AiResult | null; error?: string; }
+
+/** The words of the description the reader could not turn into criteria, and
+ * the offer to ask iCARE-AI about them. Its answer becomes criteria (dashed ✦
+ * chips above) or widens existing ones, unless it would change no result. */
+function Leftovers({words, help, actives, onAskHelp}: {words: string[]; help: Help | null; actives: Active[]; onAskHelp: (words: string[]) => void}) {
+  const concepts = help?.res?.concepts || [];
+  const said = concepts.flatMap(c => [c.name, ...c.terms]).join(' ').toLowerCase();
+  const pending = help?.res ? words.filter(w => !said.includes(w.toLowerCase())) : words;
+  const used = concepts.filter(c => actives.some(a => a.text === c.name || (a.aiTerms || []).some(t => c.terms.includes(t))));
+  return (
+    <div className="rounded-xl border border-dashed border-base-content/25 px-4 py-3 text-sm flex flex-col gap-2">
+      {pending.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span>{help?.res ? 'iCARE-AI could not place these terms either:' : 'The following terms could not be translated into criteria:'}</span>
+          {pending.map(w => <span key={w} className="badge badge-ghost">{w}</span>)}
+        </div>
+      )}
+      {!help && (
+        <button type="button" className="btn btn-sm btn-outline btn-primary w-fit gap-1" onClick={() => onAskHelp(words)}>✦ Ask AI for help with them?</button>
+      )}
+      {help?.busy && <span className="opacity-70">✦ iCARE-AI is looking at {help.words.length === 1 ? 'it' : 'them'}…</span>}
+      {help?.error && (
+        <span className="text-error">iCARE-AI is unavailable: {help.error} <button type="button" className="link ml-1" onClick={() => onAskHelp(words)}>Try again</button></span>
+      )}
+      {help?.res && (
+        <span className="opacity-80">
+          {used.length
+            ? <>✦ iCARE-AI read {help.words.length === 1 ? 'it' : 'them'} as {used.map(c => `“${c.name}”`).join(', ')}, now among the criteria above.</>
+            : concepts.length
+              ? <>✦ iCARE-AI read {help.words.length === 1 ? 'it' : 'them'} as {concepts.map(c => `“${c.name}”`).join(', ')}, but that changes no result, so no criterion was added.</>
+              : <>✦ iCARE-AI found no criterion in {help.words.length === 1 ? 'it' : 'them'}.</>}
+        </span>
+      )}
+    </div>
+  );
+}
+
+function FreeText({text, setText, parsed, actives, counts, nCohorts, onRemove, onRestore, removedCount, help, onAskHelp, onReject}: {
+  text: string; setText: (t: string) => void; parsed: ParseResult; actives: Active[]; counts: Record<string, CritCount>; nCohorts: number;
+  onRemove: (id: string) => void; onRestore: () => void; removedCount: number; help: Help | null; onAskHelp: (words: string[]) => void; onReject: (id: string, t: string) => void;
 }) {
   // Focus the box once the mode-switch transition has run (autoFocus is lost in it).
   const box = useRef<HTMLTextAreaElement>(null);
@@ -514,14 +605,7 @@ function FreeText({text, setText, parsed, actives, aiOff, counts, nCohorts, onRe
           {removedCount > 0 && <button type="button" className="text-xs link link-hover opacity-60 w-fit" onClick={onRestore}>Restore removed criteria</button>}
         </div>
       )}
-      {text && parsed.leftovers.length > 0 && (
-        <div className="flex flex-wrap gap-1 items-center text-sm">
-          <span className="opacity-60">{aiOff ? 'Not understood (add as a keyword):' : 'Left to iCARE-AI, or add as a keyword:'}</span>
-          {parsed.leftovers.slice(0, 8).map(w => (
-            <button key={w} type="button" className="px-2 rounded-full border border-dashed border-base-content/30 opacity-70 hover:opacity-100 text-xs" onClick={() => onKeyword(w)}>{w} +</button>
-          ))}
-        </div>
-      )}
+      {text && parsed.leftovers.length > 0 && <Leftovers words={parsed.leftovers.slice(0, 10)} help={help} actives={actives} onAskHelp={onAskHelp} />}
     </div>
   );
 }

@@ -421,7 +421,7 @@ export const COUNTRIES: [string, RegExp, string[]][] = [
 export interface Span { start: number; end: number; critId: string; kind: CriterionKind; }
 export interface ParseResult { criteria: Criterion[]; spans: Span[]; leftovers: string[]; }
 
-const STOP = new Set('a an and or the of in on at to with without for from by be is are was were that which who whose have has having had measured measure measurement measurements available data study studies cohort cohorts patient patients participant participants people subjects individuals both well as also any all some where i we need want looking find show me list give least more than over above under below between baseline follow up followup visit visits years year aged age older younger only plus including include includes design designs'.split(' '));
+const STOP = new Set('a an and or the of in on at to with without for from by be is are was were that which who whose have has having had measured measure measurement measurements available data study studies cohort cohorts patient patients participant participants people subjects individuals both well as also any all some where i we need want looking find show me list give least more than over above under below between baseline follow up followup visit visits years year aged age older younger only plus including include includes design designs use uses using used taking take takes treated receiving received who having those these such like e.g. i.e'.split(' '));
 
 const num = (s: string) => {
   const t = s.toLowerCase().replace(/,/g, '').trim();
@@ -570,8 +570,13 @@ export function parseQuery(text: string): ParseResult {
   // Morbidities and measures: lexicon hits, merged when joined by "or" / "/".
   const lexHits = (lex: Lexeme[], kind: 'morbidity' | 'variable') => {
     const hits: {lx: Lexeme; s: number; e: number}[] = [];
+    // A measure also takes in the words that only say what kind of thing it is
+    // or how it is used ("SGLT2 inhibitor use", "NT-proBNP levels", "statin therapy").
+    const TAIL = /^[\s-]*(?:(?:inhibitors?|blockers?|blocking agents?|antagonists?|agonists?|agents?|therapy|therapies|treatment|medications?|drugs?|use|users?|intake|levels?|values?|concentrations?|measurements?|tests?|scores?)\b[\s-]*)+/;
     lex.forEach(lx => each(lx.re, m => {
-      const s = m.index, e = m.index + m[0].length;
+      const s = m.index;
+      let e = m.index + m[0].length;
+      if (kind === 'variable') { const t = src.slice(e).match(TAIL); if (t) e += t[0].replace(/[\s-]+$/, '').length; }
       if (free(s, e) && !hits.some(h => s < h.e && e > h.s)) hits.push({lx, s, e});
     }));
     hits.sort((a, b) => a.s - b.s);

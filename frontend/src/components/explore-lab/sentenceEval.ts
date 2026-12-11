@@ -205,17 +205,39 @@ function toLineEval(e: Evaluation, cr: Criterion): LineEval {
   return {status: e.status === 'met' ? 'met' : e.status === 'partial' ? 'partial' : 'missed', vars, meta};
 }
 
-/** Criteria read from the free text, each widened by the iCARE-AI concept it overlaps. */
-export function textActives(parsed: ParseResult, ctx: Ctx, removed: Set<string>, rejected: Set<string>, keywords: string[]): Active[] {
+// Terms that say nothing about what is measured: numbers, and words about age,
+// people or study use. iCARE-AI sometimes returns them for a part of the request
+// the parser already turned into a criterion ("aged 65+" → "age", "65").
+const GENERIC = new Set(['age', 'aged', 'ages', 'year', 'years', 'old', 'older', 'elderly', 'adult', 'adults', 'patient', 'patients',
+  'participant', 'participants', 'subject', 'subjects', 'people', 'person', 'persons', 'study', 'studies', 'cohort', 'cohorts',
+  'trial', 'trials', 'use', 'user', 'users', 'usage', 'male', 'female', 'men', 'women', 'sex', 'gender', 'data', 'baseline', 'follow-up', 'follow up']);
+export const isGenericTerm = (t: string) => { const s = t.trim().toLowerCase(); return !s || /^[\d.,<>=≥≤+\-\s%]+$/.test(s) || GENERIC.has(s); };
+
+/** Criteria read from the free text, each widened by the iCARE-AI concept it
+ * overlaps. `dropped` holds "<criterion id>|<term>" keys of AI terms not to use:
+ * those the user removed and those that would change no result. */
+export function textActives(parsed: ParseResult, ctx: Ctx, removed: Set<string>, dropped: Set<string>, keywords: string[]): Active[] {
   const {ai, hier} = ctx;
   const used = new Set<string>();
   const out: Active[] = [];
-  parsed.criteria.filter(cr => !removed.has(cr.id)).forEach(cr => {
+  const crits = parsed.criteria.filter(cr => !removed.has(cr.id));
+  // AI concepts that restate a criterion the parser already has without search
+  // terms (age, size, period, design…), or that hold only generic terms, add nothing.
+  (ai?.concepts || []).forEach(con => {
+    if (con.terms.every(isGenericTerm)) { used.add(con.name); return; }
+    if (crits.some(cr => !('terms' in cr) && overlap(con, [], describe(cr)) > 0)) used.add(con.name);
+  });
+  crits.forEach(cr => {
     let aiTerms: string[] = [];
     if (ai && 'terms' in cr && (cr.kind === 'variable' || cr.kind === 'text' || cr.kind === 'morbidity')) {
-      ai.concepts.forEach(con => { if (!used.has(con.name) && overlap(con, cr.terms, cr.label) > 0) { used.add(con.name); aiTerms.push(...extraTerms(con, [...cr.terms, ...aiTerms])); } });
+      const own = [...cr.terms, cr.label, describe(cr)];
+      ai.concepts.forEach(con => {
+        if (used.has(con.name) || overlap(con, cr.terms, cr.label) <= 0) return;
+        used.add(con.name);
+        aiTerms.push(...extraTerms(con, [...own, ...aiTerms]).filter(t => !isGenericTerm(t)));
+      });
     }
-    aiTerms = aiTerms.filter(t => !rejected.has(`${cr.id}|${t}`));
+    aiTerms = aiTerms.filter(t => !dropped.has(`${cr.id}|${t}`));
     const variableBased = cr.kind === 'variable' || cr.kind === 'text';
     out.push({
       id: cr.id, short: KIND_LABEL[cr.kind], text: describe(cr), kind: cr.kind, aiTerms, variableBased: cr.kind === 'variable',
@@ -252,7 +274,8 @@ export function textActives(parsed: ParseResult, ctx: Ctx, removed: Set<string>,
   // Concepts iCARE-AI found that the text parser did not.
   (ai?.concepts || []).filter(con => !used.has(con.name)).forEach(con => {
     const id = `ai:${con.name.toLowerCase()}`;
-    const terms = con.terms.filter(t => !rejected.has(`${id}|${t}`));
+    const terms = con.terms.filter(t => !isGenericTerm(t) && !dropped.has(`${id}|${t}`));
+    if (!terms.length) return;
     out.push({
       id, short: 'iCARE-AI', text: con.name, kind: 'ai', aiTerms: terms, variableBased: true,
       ev: c => {

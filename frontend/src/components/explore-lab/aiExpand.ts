@@ -70,3 +70,13 @@ export const extraTerms = (concept: AiConcept, values: string[]) => {
   const have = new Set(values.map(compact));
   return concept.terms.filter(t => !have.has(compact(t)));
 };
+
+/** Two AI answers as one: concepts (by name) and catalogue-search hits. */
+export function mergeAi(a: AiResult | null, b: AiResult | null): AiResult | null {
+  if (!a) return b;
+  if (!b) return a;
+  const names = new Set(a.concepts.map(c => c.name.toLowerCase()));
+  const server = new Map(a.server);
+  b.server.forEach((v, k) => { if (!server.has(k)) server.set(k, v); });
+  return {question: a.question, concepts: [...a.concepts, ...b.concepts.filter(c => !names.has(c.name.toLowerCase()))], server};
+}
