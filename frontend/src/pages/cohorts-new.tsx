@@ -22,14 +22,14 @@
 // some met. Cards show per-criterion status, the matching variables with how
 // they were found, chart thumbnails, why a criterion is missing (no dictionary,
 // not collected, maybe unmapped, not reported), and an upper bound of the
-// participants with every selected variable. Cohorts can be shortlisted (kept
+// participants with every selected variable. Cohorts go into an analysis basket (kept
 // across searches), compared side by side and sent to the data clean room.
 
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {flushSync} from 'react-dom';
 import Head from 'next/head';
 import Link from 'next/link';
-import {BarChart2, Columns, Edit3, Info, List, Minus, Plus, Star, Users, X} from 'react-feather';
+import {BarChart2, Columns, Edit3, Info, List, Minus, Plus, ShoppingCart, Users, X} from 'react-feather';
 import {useCohorts} from '@/components/CohortsContext';
 import {Cohort, Variable} from '@/types';
 import {buildIcd10Tree, cohortIcd10Entries, cohortMatchesIcd10, Icd10Node, Icd10Tree} from '@/components/Icd10FilterTree';
@@ -99,6 +99,7 @@ export default function CohortsV5() {
   const [shortlist, setShortlist] = useState<string[]>([]);
   const [shortlistLoaded, setShortlistLoaded] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [noDictNotice, setNoDictNotice] = useState<string | null>(null);
   const latestQ = useRef('');
 
   useEffect(() => { fetchExclusions().then(setExclusions); }, []);
@@ -107,6 +108,12 @@ export default function CohortsV5() {
     setShortlistLoaded(true);
   }, []);
   useEffect(() => { if (shortlistLoaded) localStorage.setItem(SHORTLIST_KEY, JSON.stringify(shortlist)); }, [shortlist, shortlistLoaded]);
+  useEffect(() => {
+    if (!noDictNotice) return;
+    const key = (e: KeyboardEvent) => { if (e.key === 'Escape') setNoDictNotice(null); };
+    document.addEventListener('keydown', key);
+    return () => document.removeEventListener('keydown', key);
+  }, [noDictNotice]);
   useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(null), 5000); return () => clearTimeout(t); }, [toast]);
 
   const parsed = useMemo(() => parseQuery(freeText), [freeText]);
@@ -244,6 +251,13 @@ export default function CohortsV5() {
 
   const hasStats = (cohortId: string, name: string) => { const s = stats[cohortId]; return s instanceof Set && s.has(name.toLowerCase().trim()); };
   const openVar = (cohortId: string, name: string) => (hasStats(cohortId, name) ? setGraph({cohortId, name}) : setDetail({cohortId, name}));
+  // Both modes: criteria lines keep their kinds but lose their values; the
+  // description, removed chips, AI term choices and leftover help are reset.
+  const clearCriteria = () => change(() => {
+    if (mode === 'criteria') setLines(ls => ls.map(l => ({...l, values: [], mode: 'any'})));
+    else { setFreeText(''); setRemoved(new Set()); setHelp(null); }
+    setRejected(new Set());
+  });
   const togglePin = (id: string) => setShortlist(s => (s.includes(id) ? s.filter(x => x !== id) : [...s, id]));
 
   const addShortlistToDcr = () => {
@@ -269,7 +283,10 @@ export default function CohortsV5() {
   const aiAdded = actives.reduce((n, a) => n + (a.aiTerms?.length || 0), 0);
   const cardProps = (r: Result) => ({
     r, actives, stats: stats[r.c.cohort_id], hasStats: (name: string) => hasStats(r.c.cohort_id, name), pinned: shortlist.includes(r.c.cohort_id),
-    onPin: () => togglePin(r.c.cohort_id), onOpen: () => setOverlay(r.c.cohort_id),
+    // A cohort without a data dictionary has no variables to analyse: it can be
+    // found, but not put in the basket (taking one out still works).
+    onPin: () => (!shortlist.includes(r.c.cohort_id) && !Object.keys(r.c.variables || {}).length ? setNoDictNotice(r.c.cohort_id) : togglePin(r.c.cohort_id)),
+    onOpen: () => setOverlay(r.c.cohort_id),
     onVar: (name: string) => openVar(r.c.cohort_id, name), onChart: (name: string) => setGraph({cohortId: r.c.cohort_id, name}),
   });
 
@@ -304,9 +321,6 @@ export default function CohortsV5() {
                       <button type="button" className="lab5-plus" aria-label="Add a criterion" aria-expanded={adding} onClick={() => setAdding(!adding)}><Plus size={26} /></button>
                     </div>
                     <span className="text-sm opacity-60">{adding ? 'Choose the kind of criterion to add' : 'Add a criterion'}</span>
-                    {actives.length > 0 && (
-                      <button type="button" className="ml-auto text-sm link link-hover opacity-70" onClick={() => change(() => setLines(ls => ls.map(l => ({...l, values: []}))))}>Clear all criteria</button>
-                    )}
                     {adding && (
                       <Popover onClose={() => setAdding(false)} className="top-14 left-0 w-80">
                         <ul className="menu menu-sm p-1">
@@ -361,6 +375,14 @@ export default function CohortsV5() {
         </div>
       </section>
 
+      {(mode === 'criteria' ? actives.length > 0 : freeText.trim() !== '') && (
+        <div className="flex justify-center px-6 pb-6">
+          <button type="button" className="btn btn-outline btn-error btn-wide gap-2 bg-base-100" onClick={clearCriteria}>
+            <X size={18} /> Clear criteria
+          </button>
+        </div>
+      )}
+
       {/* Results */}
       <section className="max-w-[110rem] mx-auto px-6 pb-32">
         <div className="mb-2 text-sm" aria-live="polite">
@@ -398,6 +420,21 @@ export default function CohortsV5() {
 
       {shortlist.length > 0 && (
         <ShortlistTray ids={shortlist} onRemove={togglePin} onClear={() => setShortlist([])} onCompare={() => setComparing(true)} onDcr={addShortlistToDcr} />
+      )}
+      {noDictNotice && (
+        <div className="modal modal-open" role="alertdialog" aria-modal="true" aria-labelledby="nodict-title" onClick={() => setNoDictNotice(null)}>
+          <div className="modal-box max-w-md" onClick={e => e.stopPropagation()}>
+            <h3 id="nodict-title" className="font-semibold text-lg flex items-center gap-2"><ShoppingCart size={18} /> {noDictNotice} can’t be added yet</h3>
+            <p className="mt-3 text-sm leading-relaxed">
+              The owners of this study have not uploaded its data dictionary, so there are no variables to analyse and it cannot currently be added to an analysis.
+              You can still open the study to read its description and contacts.
+            </p>
+            <div className="modal-action">
+              <button type="button" className="btn btn-ghost" onClick={() => { setOverlay(noDictNotice); setNoDictNotice(null); }}>Open the study</button>
+              <button type="button" className="btn btn-primary" autoFocus onClick={() => setNoDictNotice(null)}>OK</button>
+            </div>
+          </div>
+        </div>
       )}
       {toast && <div className="toast toast-center toast-top z-50"><div className="alert alert-success text-sm max-w-xl">{toast}</div></div>}
 
@@ -666,9 +703,12 @@ function Popover({children, onClose, className = ''}: {children: React.ReactNode
 
 function Picker({line, cohorts, tree, exclusions, pool, onChange, onDone}: {line: Line; cohorts: Record<string, Cohort>; tree: Icd10Tree; exclusions: Exclusions; pool: Set<string> | null; onChange: (l: Line) => void; onDone: () => void}) {
   const def = LINE[line.type];
+  // Picking a term closes the menu; taking one out (its × chip) leaves it open.
   const toggle = (v: string) => {
     if (def.single) { onChange({...line, values: line.values[0] === v ? [] : [v]}); onDone(); return; }
-    onChange({...line, values: line.values.includes(v) ? line.values.filter(x => x !== v) : [...line.values, v]});
+    const adding = !line.values.includes(v);
+    onChange({...line, values: adding ? [...line.values, v] : line.values.filter(x => x !== v)});
+    if (adding) onDone();
   };
   const domain = CLOUD[line.type];
   const cs = Object.values(cohorts);
@@ -778,7 +818,6 @@ function Cloud({domain, cohorts, exclusions, pool, selected, onToggle}: {domain:
                     title={`${origin}: ${p.vars} variable${p.vars === 1 ? '' : 's'} in ${p.cohorts} stud${p.cohorts === 1 ? 'y' : 'ies'}`}
                     className={`rounded px-1 transition-colors ${cls}`}
                     style={{fontSize: `${0.8 + 0.7 * scale(p)}rem`, fontWeight: p.cohorts > 1 ? 500 : 400, opacity: on || related ? 1 : 0.6 + 0.4 * scale(p)}}>
-              {p.kind === 'concept' && <span aria-label="concept" className="mr-0.5 text-[0.7em] align-middle">◆</span>}
               <span className={p.kind === 'concept' ? 'italic' : ''}>{p.text}</span>
               <span className="ml-1 text-[0.62rem] font-normal opacity-70 whitespace-nowrap">{p.vars} var{p.vars === 1 ? '' : 's'} in {p.cohorts} stud{p.cohorts === 1 ? 'y' : 'ies'}</span>
               <PoolBadge n={inPool} />
@@ -876,10 +915,10 @@ function CohortCard({r, actives, stats, hasStats, pinned, onPin, onOpen, onVar, 
               </span>
             </div>
           )}
-          <button type="button" className={`btn btn-ghost btn-sm btn-circle ${pinned ? 'text-amber-500' : 'opacity-50 hover:opacity-100'}`} aria-pressed={pinned}
-                  aria-label={pinned ? `Remove ${c.cohort_id} from the shortlist` : `Add ${c.cohort_id} to the shortlist`} title={pinned ? 'In your shortlist' : 'Add to the shortlist'}
+          <button type="button" className={`btn btn-sm btn-circle ${pinned ? 'btn-primary' : 'btn-ghost opacity-50 hover:opacity-100'}`} aria-pressed={pinned}
+                  aria-label={pinned ? `Remove ${c.cohort_id} from the analysis basket` : `Add ${c.cohort_id} to the analysis basket`} title={pinned ? 'In your analysis basket (click to take it out)' : 'Add to the analysis basket'}
                   onClick={e => { e.stopPropagation(); onPin(); }}>
-            <Star size={18} fill={pinned ? 'currentColor' : 'none'} />
+            <ShoppingCart size={17} />
           </button>
         </div>
       </div>
@@ -1000,20 +1039,20 @@ const Hl = ({text, term}: {text: string; term: string}) => {
   return j >= 0 ? mark(j, w.length) : <>{text}</>;
 };
 
-// --------------------------------------------------------- shortlist
+// --------------------------------------------------- analysis basket
 
 function ShortlistTray({ids, onRemove, onClear, onCompare, onDcr}: {ids: string[]; onRemove: (id: string) => void; onClear: () => void; onCompare: () => void; onDcr: () => void}) {
   return (
-    <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-30 bg-base-100 border border-base-300 shadow-xl rounded-2xl px-4 py-3 flex flex-wrap items-center gap-3 max-w-[min(64rem,95vw)]" role="region" aria-label="Shortlist">
-      <span className="text-sm font-semibold flex items-center gap-1"><Star size={15} className="text-amber-500" fill="currentColor" /> Shortlist</span>
+    <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-30 bg-base-100 border border-base-300 shadow-xl rounded-2xl px-4 py-3 flex flex-wrap items-center gap-3 max-w-[min(64rem,95vw)]" role="region" aria-label="Analysis basket">
+      <span className="text-sm font-semibold flex items-center gap-1.5"><ShoppingCart size={16} className="text-primary" /> Analysis basket</span>
       <div className="flex flex-wrap gap-1">
         {ids.map(id => (
-          <span key={id} className="badge gap-1">{id}<button type="button" aria-label={`Remove ${id} from the shortlist`} onClick={() => onRemove(id)}><X size={11} /></button></span>
+          <span key={id} className="badge gap-1">{id}<button type="button" aria-label={`Remove ${id} from the analysis basket`} onClick={() => onRemove(id)}><X size={11} /></button></span>
         ))}
       </div>
       <div className="flex items-center gap-2 ml-auto">
-        <button type="button" className="btn btn-sm btn-primary gap-1" disabled={ids.length < 2} onClick={onCompare} title={ids.length < 2 ? 'Shortlist at least two cohorts to compare them' : 'Compare side by side'}><Columns size={14} /> Compare {ids.length}</button>
-        <button type="button" className="btn btn-sm" onClick={onDcr} title="Add the shortlisted cohorts (their matching variables, or all when there are no criteria) to the data clean room">Add to data clean room</button>
+        <button type="button" className="btn btn-sm btn-primary gap-1" disabled={ids.length < 2} onClick={onCompare} title={ids.length < 2 ? 'Put at least two cohorts in the basket to compare them' : 'Compare side by side'}><Columns size={14} /> Compare {ids.length}</button>
+        <button type="button" className="btn btn-sm" onClick={onDcr} title="Check out: add the cohorts in the basket (their matching variables, or all when there are no criteria) to the data clean room">Check out to data clean room</button>
         <button type="button" className="btn btn-sm btn-ghost" onClick={onClear}>Clear</button>
       </div>
     </div>
@@ -1046,7 +1085,7 @@ function CompareView({rows, actives, hasStats, onVar, onClose, onOpen, onRemove}
   ];
   return (
     <div className="fixed inset-0 z-40 bg-black/40 flex items-start justify-center p-4 md:p-8" onClick={onClose}>
-      <div role="dialog" aria-modal="true" aria-label="Compare the shortlisted cohorts" className="bg-base-100 rounded-2xl shadow-2xl w-full max-w-[110rem] max-h-full flex flex-col overflow-hidden" onClick={e => e.stopPropagation()}>
+      <div role="dialog" aria-modal="true" aria-label="Compare the cohorts in the analysis basket" className="bg-base-100 rounded-2xl shadow-2xl w-full max-w-[110rem] max-h-full flex flex-col overflow-hidden" onClick={e => e.stopPropagation()}>
         <header className="flex items-center gap-4 px-6 py-4 border-b border-base-300">
           <h2 className="text-xl font-semibold">Compare {rows.length} cohorts</h2>
           {rows.length > 5 && <span className="text-xs opacity-60">Comparisons read best with five or fewer.</span>}
@@ -1061,7 +1100,7 @@ function CompareView({rows, actives, hasStats, onVar, onClose, onOpen, onRemove}
                   <th key={r.c.cohort_id} className="min-w-[16rem] align-top">
                     <div className="flex items-start gap-2">
                       <button type="button" className="text-base font-semibold link link-hover text-left" onClick={() => onOpen(r.c.cohort_id)}>{r.c.cohort_id}</button>
-                      <button type="button" className="btn btn-ghost btn-xs btn-circle ml-auto" aria-label={`Remove ${r.c.cohort_id} from the comparison and shortlist`} onClick={() => onRemove(r.c.cohort_id)}><X size={12} /></button>
+                      <button type="button" className="btn btn-ghost btn-xs btn-circle ml-auto" aria-label={`Remove ${r.c.cohort_id} from the comparison and the basket`} onClick={() => onRemove(r.c.cohort_id)}><X size={12} /></button>
                     </div>
                     {actives.length > 0 && <div className="flex gap-0.5 mt-1">{actives.map(a => <span key={a.id} className={`w-5 h-1.5 rounded-full ${STATUS_CLS[r.evals[a.id].status]}`} />)}</div>}
                   </th>
@@ -1111,7 +1150,7 @@ function CompareView({rows, actives, hasStats, onVar, onClose, onOpen, onRemove}
           </table>
         </div>
         <footer className="px-6 py-3 border-t border-base-300 text-xs opacity-70">
-          Data access goes through the data clean room: add the shortlist from the tray, then use “Create a Data Clean Room” at the top. <Link className="link" href="/dcrs">My DCRs</Link>
+          Data access goes through the data clean room: check out the basket from the tray, then use “Create a Data Clean Room” at the top. <Link className="link" href="/dcrs">My DCRs</Link>
         </footer>
       </div>
     </div>
