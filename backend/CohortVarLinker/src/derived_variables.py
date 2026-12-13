@@ -72,12 +72,20 @@ def _rows_with_ids(rows: list, ids: Set[int], key: str = "omop_id") -> list:
     return [r for r in rows if _as_int(r.get(key)) in ids]
 
 
-def _input_visits(context: dict, input_ids: List[Set[int]], side: str) -> Set[str]:
-    """Visits at which every input occurs on `side` (empty: cannot compute)."""
+def _input_visits(context: dict, input_ids: List[Set[int]], side: str,
+                  fixed: Optional[List[bool]] = None) -> Set[str]:
+    """Visits at which every input occurs on `side` (empty: cannot compute).
+
+    A fixed input (definition "fixed_inputs", e.g. sex assigned at birth) does
+    not change over time: it must occur at some visit but is reused at every
+    visit of the other inputs. If all inputs are fixed, their own visits count.
+    """
     id_key = "somop_id" if side == "source" else "tomop_id"
     visit_key = "source_visit" if side == "source" else "target_visit"
+    fixed = fixed or [False] * len(input_ids)
     per_input: List[Set[str]] = []
-    for ids in input_ids:
+    fixed_visits: List[Set[str]] = []
+    for ids, is_fixed in zip(input_ids, fixed):
         rows = _rows_with_ids(context[side], ids)
         if rows:
             visits = {_visit(r.get("visit")) for r in rows}
@@ -88,8 +96,10 @@ def _input_visits(context: dict, input_ids: List[Set[int]], side: str) -> Set[st
         # derivation, so the side cannot compute the variable.
         if not visits:
             return set()
-        per_input.append(visits)
-    return set.intersection(*per_input) if per_input else set()
+        (fixed_visits if is_fixed else per_input).append(visits)
+    if per_input:
+        return set.intersection(*per_input)
+    return set.intersection(*fixed_visits) if fixed_visits else set()
 
 
 def condition_text(condition: Optional[dict]) -> str:
@@ -137,7 +147,7 @@ def check_condition(condition: dict, input_ids: Set[int], nodes: Iterable[Any], 
 
 
 def _input_names(context: dict, input_ids: List[Set[int]], side: str, visit: str,
-                 preferred: Set[int] = frozenset()) -> str:
+                 preferred: Set[int] = frozenset(), fixed: Optional[List[bool]] = None) -> str:
     """Variables on `side` the derived variable is computed from at `visit`, '|'-joined.
 
     When several variables qualify for one input, those with a preferred concept
@@ -146,17 +156,22 @@ def _input_names(context: dict, input_ids: List[Set[int]], side: str, visit: str
     """
     id_key = "somop_id" if side == "source" else "tomop_id"
     visit_key = "source_visit" if side == "source" else "target_visit"
+    fixed = fixed or [False] * len(input_ids)
     names: List[str] = []
-    for ids in input_ids:
+    for ids, is_fixed in zip(input_ids, fixed):
         rows = [r for r in _rows_with_ids(context[side], ids) if _visit(r.get("visit")) == visit]
         if not rows:
             rows = [r for r in _rows_with_ids(context["mapped"], ids, id_key)
                     if _visit(r.get(visit_key)) == visit]
+        if not rows and is_fixed:
+            rows = _rows_with_ids(context[side], ids) or _rows_with_ids(context["mapped"], ids, id_key)
         id_key_row = "omop_id" if rows and "omop_id" in rows[0] else id_key
         best = [r for r in rows if _as_int(r.get(id_key_row)) in preferred]
         rows = best or rows
-        names.extend(str(r[side]) for r in rows if r.get(side))
-    return "|".join(dict.fromkeys(names))
+        for r in rows:
+            # a stand-in for a derived input lists the real variables beneath it
+            names.extend(str(r.get("derived_inputs") or r.get(side) or "").split("|"))
+    return "|".join(dict.fromkeys(n for n in names if n))
 
 
 def _name_for_visit(rows: list, visit: str, default: str, key: str) -> str:
@@ -180,6 +195,7 @@ def derived_variable_rows(
     omop_id = int(definition["omop_id"])
     condition = definition.get("condition")
     preferred = {int(i) for i in definition.get("preferred_input_omops", [])}
+    fixed = fixed_mask(definition)
 
     source_has = _rows_with_ids(context["source"], derived_ids)
     target_has = _rows_with_ids(context["target"], derived_ids)
@@ -189,8 +205,8 @@ def derived_variable_rows(
         if _as_int(row.get("somop_id")) in derived_ids and _as_int(row.get("tomop_id")) in derived_ids:
             return []
 
-    source_visits = _input_visits(context, input_ids, "source")
-    target_visits = _input_visits(context, input_ids, "target")
+    source_visits = _input_visits(context, input_ids, "source", fixed)
+    target_visits = _input_visits(context, input_ids, "target", fixed)
     source_visits |= {_visit(r.get("visit")) for r in source_has} - {""}
     target_visits |= {_visit(r.get("visit")) for r in target_has} - {""}
     if not source_visits or not target_visits:
@@ -209,9 +225,7 @@ def derived_variable_rows(
     tgt_unit = target_has[0].get("unit_label") if target_has and not src_unit else ""
     unit = definition.get("unit", "")
 
-    rule = f"Derived variable {name} using parameter columns {definition['required_omops']}."
-    if condition:
-        rule += f" Condition: {condition_text(condition)}."
+    rule = derivation_rule(definition)
 
     rows = []
     for src_visit, tgt_visit in aligned:
@@ -249,13 +263,32 @@ def derived_variable_rows(
             "source_derivation_condition": checks["source"],
             "target_derivation_condition": checks["target"],
             # input variables of a computed side; blank where the study has the variable
-            "source_derivation_inputs": _input_names(context, input_ids, "source", src_visit, preferred)
+            "source_derivation_inputs": _input_names(context, input_ids, "source", src_visit, preferred, fixed)
                                         if source_name == derived_name else "",
-            "target_derivation_inputs": _input_names(context, input_ids, "target", tgt_visit, preferred)
+            "target_derivation_inputs": _input_names(context, input_ids, "target", tgt_visit, preferred, fixed)
                                         if target_name == derived_name else "",
         }
         rows.append(row)
     return rows
+
+
+def fixed_mask(definition: dict) -> List[bool]:
+    """Per required input: True if the definition lists it in "fixed_inputs"."""
+    fixed = {int(i) for i in definition.get("fixed_inputs", [])}
+    return [int(i) in fixed for i in definition["required_omops"]]
+
+
+def derivation_rule(definition: dict) -> str:
+    """transformation_rule text: the formula (when configured), the inputs and the condition."""
+    name, inputs = definition["name"], definition["required_omops"]
+    formula = definition.get("formula")
+    rule = (f"Derived variable {name}: {formula}. Inputs: {inputs}." if formula
+            else f"Derived variable {name} using parameter columns {inputs}.")
+    if definition.get("fixed_inputs"):
+        rule += f" Fixed inputs (do not change over time, reused at every visit): {definition['fixed_inputs']}."
+    if definition.get("condition"):
+        rule += f" Condition: {condition_text(definition['condition'])}."
+    return rule
 
 
 def _real_variable_stats(row: dict, nodes_by_name: Dict[str, Dict[str, Any]]) -> None:
@@ -270,6 +303,51 @@ def _real_variable_stats(row: dict, nodes_by_name: Dict[str, Dict[str, Any]]) ->
         row[f"{side}_data_type"] = node.data_type or ""
 
 
+def _is_input_of_another(graph, definition: dict, definitions: List[dict]) -> bool:
+    """True if some other definition lists this one's concept among its inputs."""
+    own = int(definition["omop_id"])
+    for other in definitions:
+        if other is definition:
+            continue
+        for i in other["required_omops"]:
+            if int(i) == own or (graph is not None and graph.check_concept_match(own, int(i))[0]):
+                return True
+    return False
+
+
+def _derived_input_stand_ins(context: dict, graph, definitions: List[dict],
+                             study_ids: Set[int]) -> Dict[int, Dict[str, list]]:
+    """Stand-in variables for derived variables that are inputs of other definitions.
+
+    A study that lacks such a variable (e.g. Age) but can compute it from real
+    variables at a visit gets a stand-in element there, so a definition that
+    needs it (e.g. CKD-EPI) can be computed. Stand-ins are built from real
+    variables only: one level of derivation, no chains or loops. They only
+    serve as inputs and never become rows themselves.
+    """
+    out: Dict[int, Dict[str, list]] = {}
+    for definition in definitions:
+        if not _is_input_of_another(graph, definition, definitions):
+            continue
+        omop_id = int(definition["omop_id"])
+        own_ids = same_concept_ids(graph, omop_id, study_ids)
+        input_ids = [same_concept_ids(graph, i, study_ids) for i in definition["required_omops"]]
+        fixed = fixed_mask(definition)
+        name = f"derived_{definition['name']}"
+        per_side = {}
+        for side in ("source", "target"):
+            have = {_visit(r.get("visit")) for r in _rows_with_ids(context[side], own_ids)}
+            per_side[side] = [
+                {"omop_id": omop_id, "visit": visit, side: name, "source": name,
+                 "description": definition["label"],
+                 "derived_inputs": _input_names(context, input_ids, side, visit, fixed=fixed)}
+                for visit in sorted(_input_visits(context, input_ids, side, fixed) - have)
+            ]
+        if per_side["source"] or per_side["target"]:
+            out[omop_id] = per_side
+    return out
+
+
 def compute_derived_variables(df: pd.DataFrame, src_collection, tgt_collection,
                               graph, definitions: List[dict]) -> pd.DataFrame:
     """Append derived-variable rows to the mapped DataFrame."""
@@ -281,12 +359,21 @@ def compute_derived_variables(df: pd.DataFrame, src_collection, tgt_collection,
     }
     study_ids = {i for n in nodes["source"] + nodes["target"] if (i := _as_int(n.main_id)) is not None}
 
+    stand_ins = _derived_input_stand_ins(context, graph, definitions, study_ids)
+    study_ids |= set(stand_ins)
+
     new_rows = []
     for definition in definitions:
         condition = definition.get("condition")
+        derived_ids = same_concept_ids(graph, definition["omop_id"], study_ids)
+        # other definitions' stand-ins may serve as inputs; never the variable's own
+        ctx = {**context, **{side: context[side] + [r for d, rows in stand_ins.items()
+                                                     if int(d) not in derived_ids
+                                                     for r in rows[side]]
+                             for side in ("source", "target")}}
         new_rows.extend(derived_variable_rows(
-            context, definition,
-            derived_ids=same_concept_ids(graph, definition["omop_id"], study_ids),
+            ctx, definition,
+            derived_ids=derived_ids,
             input_ids=[same_concept_ids(graph, i, study_ids) for i in definition["required_omops"]],
             condition_ids=same_concept_ids(graph, condition["input"], study_ids) if condition else set(),
             nodes=nodes,
