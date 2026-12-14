@@ -1577,7 +1577,7 @@ function StudyOverlay({r, actives, onClose, onVar, hasStats}: {r: Result; active
     ['Participants', n ? fmt(n) : '—'],
     ['Study period', `${c.study_start || '?'} – ${c.study_end || (String(c.study_ongoing).toLowerCase().startsWith('y') ? 'ongoing' : '?')}`],
     ['Location', c.population_location || '—'],
-    ['Data dictionary', nVars ? `${fmt(nVars)} variables, ${Math.round((1 - unmappedShare(c)) * 100)}% mapped` : 'not uploaded'],
+    ['Data dictionary', nVars ? `${fmt(nVars)} variables` : 'not uploaded'],
   ];
   return (
     <div className="fixed inset-0 z-40 bg-black/40 flex items-start justify-center p-4 md:p-10" onClick={onClose}>
