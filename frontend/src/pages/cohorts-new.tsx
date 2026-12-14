@@ -5,17 +5,17 @@
 //   Criteria selection — a sentence, one criterion per line:
 //     I am looking for a study focused on [ICD-10 term ▾]
 //     with medication [phrase ▾]
-//     that also measures [phrase ▾]
+//     that also records [phrase ▾]   (measurements, conditions, observations…: one cloud)
 //     (+ adds a criterion; − removes one)
 //   Free text description — a request typed as a sentence; the phrases the
 //     browser recognises are highlighted and become criteria.
 // Matching (components/explore-lab/sentenceEval.ts): label phrases, the
 // variables' standard concepts and the OMOP hierarchy above them (backend
 // /api/concept-expansion: "beta blocker" finds metoprolol through ATC C07A), and
-// the study metadata. iCARE-AI (/api/chat/plan-search) proposes related terms
-// and runs its catalogue search; what only it found is shown as its own status
-// (✦), each AI term with the cohorts it adds and a button to drop it. A checkbox
-// turns the AI off.
+// the study metadata. iCARE-AI (/api/chat/plan-search) is tried in the
+// background: when its related terms and catalogue search would find more
+// cohorts, a button offers to apply them; what only they find is shown as its
+// own status (✦), each AI term with the cohorts it adds and a button to drop it.
 // Each criterion shows how many cohorts meet it and how many more would match
 // without it; each word-cloud item, how many cohorts would match with the other
 // criteria. Results come in bands: every criterion met, one missing (named),
@@ -25,16 +25,16 @@
 // participants with every selected variable. Cohorts go into an analysis basket (kept
 // across searches), compared side by side and sent to the data clean room.
 
-import React, {useEffect, useMemo, useRef, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {flushSync} from 'react-dom';
 import Head from 'next/head';
 import Link from 'next/link';
-import {BarChart2, Columns, Edit3, Info, List, Minus, Plus, ShoppingCart, Users, X} from 'react-feather';
+import {BarChart2, Columns, Database, Edit3, Info, List, Minus, Plus, ShoppingCart, Users, X} from 'react-feather';
 import {useCohorts} from '@/components/CohortsContext';
 import {Cohort, Variable} from '@/types';
 import {buildIcd10Tree, cohortIcd10Entries, cohortMatchesIcd10, Icd10Node, Icd10Tree} from '@/components/Icd10FilterTree';
 import {COUNTRIES, DESIGN_LABEL, DesignKey, EXAMPLE_QUERIES, ParseResult, designOf, parseQuery, participants, yearOf} from '@/components/explore-lab/criteria';
-import {DomainKey, Exclusions, NO_EXCLUSIONS, Phrase, PhraseHit, SOURCE_TEXT, fetchExclusions, phraseVocabulary, rootKey} from '@/components/explore-lab/phrases';
+import {DomainKey, Exclusions, NO_EXCLUSIONS, Phrase, PhraseHit, SOURCE_TEXT, SUB_DOMAINS, SubDomain, fetchExclusions, phraseVocabulary, rootKey} from '@/components/explore-lab/phrases';
 import {findSpan, foldKey} from '@/components/explore-lab/fold';
 import {AiResult, extraTerms, mergeAi, overlap, runAi} from '@/components/explore-lab/aiExpand';
 import {HierMap, fetchHierarchy} from '@/components/explore-lab/hierarchy';
@@ -79,13 +79,14 @@ export default function CohortsV5() {
   const tree = useMemo(() => buildIcd10Tree(all), [all]);
 
   const [mode, setMode] = useState<'criteria' | 'text'>('criteria');
-  const [lines, setLines] = useState<Line[]>(() => [newLine('icd'), newLine('drug'), newLine('measurement')]);
+  const [lines, setLines] = useState<Line[]>(() => [newLine('icd'), newLine('drug'), newLine('records')]);
   const [freeText, setFreeText] = useState('');
   const [removed, setRemoved] = useState<Set<string>>(new Set());
   const [rejected, setRejected] = useState<Set<string>>(new Set());
   const [help, setHelp] = useState<Help | null>(null);
   const [adding, setAdding] = useState(false);
-  const [aiOff, setAiOff] = useState(false);
+  // iCARE-AI's expansion is tried in the background; it applies only once the user asks for it.
+  const [aiApplied, setAiApplied] = useState(false);
   const [aiRes, setAiRes] = useState<{criteria: AiResult | null; text: AiResult | null}>({criteria: null, text: null});
   const [aiState, setAiState] = useState<{busy: boolean; error?: string}>({busy: false});
   const [hier, setHier] = useState<HierMap>({});
@@ -123,7 +124,7 @@ export default function CohortsV5() {
   const question = mode === 'text' ? freeText.trim() : sentenceOf(lines, tree);
   useEffect(() => {
     latestQ.current = question;
-    if (aiOff || question.length < 8 || aiRes[mode]?.question === question) return;
+    if (question.length < 8 || aiRes[mode]?.question === question) return;
     const m = mode;
     const t = setTimeout(() => {
       setAiState({busy: true});
@@ -133,8 +134,8 @@ export default function CohortsV5() {
     }, m === 'text' ? 1400 : 700);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [question, aiOff, mode]);
-  const baseAi = aiOff || !question ? null : aiRes[mode];
+  }, [question, mode]);
+  const baseAi = !question ? null : aiRes[mode];
   // Free text: iCARE-AI's answer about the words the reader could not place,
   // asked for with "Ask AI for help with them?", joins the expansion.
   const helpAi = mode === 'text' && help && help.text === freeText ? help.res : null;
@@ -188,9 +189,13 @@ export default function CohortsV5() {
   // (their merges apply to every match, see phrases.ts).
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const ctx: Ctx = useMemo(() => ({tree, ai, hier}), [tree, ai, hier, exclusions]);
+  // Free text: the concepts iCARE-AI was asked about explicitly ("Ask AI for help
+  // with them?") stay criteria; the background expansion only widens criteria.
+  const helpIds = useMemo(() => new Set((helpAi?.concepts || []).map(c => `ai:${c.name.toLowerCase()}`)), [helpAi]);
+  const keepExp = useCallback((as: Active[]) => (mode === 'text' ? as.filter(a => a.kind !== 'ai' || helpIds.has(a.id)) : as), [mode, helpIds]);
   // Pass 1: every AI term the user kept.
-  const actives1: Active[] = useMemo(() => buildActives(mode, lines, tree, ctx, parsed, removed, rejected, lineAi1),
-    [mode, lines, tree, ctx, parsed, removed, rejected, lineAi1]);
+  const actives1: Active[] = useMemo(() => keepExp(buildActives(mode, lines, tree, ctx, parsed, removed, rejected, lineAi1)),
+    [mode, lines, tree, ctx, parsed, removed, rejected, lineAi1, keepExp]);
   const results1 = useMemo(() => computeResults(all, actives1), [all, actives1]);
   // AI terms that would change no result are not used at all: a term counts when
   // it makes some cohort meet its criterion (for a criterion only iCARE-AI
@@ -208,10 +213,29 @@ export default function CohortsV5() {
   const dropped = useMemo(() => new Set([...Array.from(rejected), ...Array.from(ineffective)]), [rejected, ineffective]);
   const lineAi = useMemo(() => (ineffective.size ? lineAiWithout(lineAiAll, dropped) : lineAi1), [ineffective, lineAiAll, dropped, lineAi1]);
   // Pass 2: without them.
-  const actives: Active[] = useMemo(() => (ineffective.size ? buildActives(mode, lines, tree, ctx, parsed, removed, dropped, lineAi) : actives1),
-    [ineffective, mode, lines, tree, ctx, parsed, removed, dropped, lineAi, actives1]);
-  const results = useMemo(() => (actives === actives1 ? results1 : computeResults(all, actives)), [all, actives, actives1, results1]);
-  const leftOut = useMemo(() => Array.from(new Set(Array.from(ineffective).map(k => k.slice(k.indexOf('|') + 1)))), [ineffective]);
+  const activesExp: Active[] = useMemo(() => (ineffective.size ? keepExp(buildActives(mode, lines, tree, ctx, parsed, removed, dropped, lineAi)) : actives1),
+    [ineffective, mode, lines, tree, ctx, parsed, removed, dropped, lineAi, actives1, keepExp]);
+  const resultsExp = useMemo(() => (activesExp === actives1 ? results1 : computeResults(all, activesExp)), [all, activesExp, actives1, results1]);
+  // Without the expansion (only what the user asked iCARE-AI about explicitly).
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const ctxBase: Ctx = useMemo(() => ({tree, ai: helpAi, hier}), [tree, helpAi, hier, exclusions]);
+  const activesBase: Active[] = useMemo(() => buildActives(mode, lines, tree, ctxBase, parsed, removed, rejected, {}), [mode, lines, tree, ctxBase, parsed, removed, rejected]);
+  const resultsBase = useMemo(() => computeResults(all, activesBase), [all, activesBase]);
+  // What the expansion would add: cohorts meeting every criterion, and cohorts meeting more of them.
+  const expansion = useMemo(() => {
+    const metOf = (rs: Result[]) => new Map(rs.map(r => [r.c.cohort_id, Object.values(r.evals).filter(e => isMet(e.status)).length]));
+    const before = metOf(resultsBase), after = metOf(resultsExp);
+    const full = (rs: Result[]) => rs.filter(r => r.band === 'full').length;
+    const moreFull = full(resultsExp) - full(resultsBase);
+    const moreMet = Array.from(after.entries()).filter(([id, n]) => n > (before.get(id) ?? 0)).length;
+    const terms = activesExp.filter(a => (a.aiTerms || []).length).map(a => ({text: a.text, terms: a.aiTerms || []}));
+    return {moreFull, moreMet, useful: !!baseAi && activesBase.length > 0 && (moreFull > 0 || moreMet > 0), terms};
+  }, [resultsBase, resultsExp, activesExp, activesBase, baseAi]);
+  // The terms iCARE-AI proposed, per criterion, before those that change nothing were left out.
+  const tried = useMemo(() => actives1.filter(a => (a.aiTerms || []).length).map(a => `${a.text}: ${(a.aiTerms || []).join(', ')}`), [actives1]);
+  const applied = aiApplied && expansion.useful;
+  const actives = applied ? activesExp : activesBase;
+  const results = applied ? resultsExp : resultsBase;
   const userRejected = (id: string) => (lineAiAll[id] || []).filter(t => rejected.has(`${id}|${t}`)).length;
 
   const fullCount = results.filter(r => r.band === 'full').length;
@@ -264,9 +288,9 @@ export default function CohortsV5() {
   });
   const togglePin = (id: string) => setShortlist(s => (s.includes(id) ? s.filter(x => x !== id) : [...s, id]));
 
-  const addShortlistToDcr = () => {
+  const createDcr = () => {
     const dcr = {...(dataCleanRoom?.cohorts || {})};
-    let nCohorts = 0, nVars = 0;
+    let nCohorts = 0;
     const skipped: string[] = [];
     shortlist.forEach(id => {
       const r = results.find(x => x.c.cohort_id === id);
@@ -274,17 +298,21 @@ export default function CohortsV5() {
       const names = new Set<string>(dcr[id] || []);
       const matched = Object.values(r.evals).flatMap(e => e.vars.map(v => v.name));
       (matched.length ? matched : Object.keys(r.c.variables)).forEach(n => names.add(n));
-      dcr[id] = Array.from(names); nCohorts++; nVars += names.size;
+      dcr[id] = Array.from(names); nCohorts++;
     });
     const updated = {...dataCleanRoom, cohorts: dcr};
     setDataCleanRoom(updated);
     sessionStorage.setItem('dataCleanRoom', JSON.stringify(updated));
-    setToast(`Added ${nCohorts} cohort${nCohorts === 1 ? '' : 's'} (${fmt(nVars)} variables${actives.length ? ', the matching ones' : ''}) to the data clean room.${skipped.length ? ` Not added, no data dictionary: ${skipped.join(', ')}.` : ''} Open it with “Create a Data Clean Room” at the top.`);
+    if (skipped.length) setToast(`Not added, no data dictionary: ${skipped.join(', ')}.`);
+    // The wizard lives in the navigation bar; its button opens it with the
+    // cohorts just added (after this render, so it sees them).
+    if (nCohorts) setTimeout(() => document.getElementById('dcr-button')?.click(), 0);
   };
 
   const byBand = (b: Result['band']) => results.filter(r => r.band === b);
+  // Each kind of criterion once: a line takes several values, joined by "or" or "and".
+  const unusedTypes = (Object.keys(LINE) as LineType[]).filter(t => !lines.some(l => l.type === t));
   const overlayResult = overlay ? results.find(r => r.c.cohort_id === overlay) : null;
-  const aiAdded = actives.reduce((n, a) => n + (a.aiTerms?.length || 0), 0);
   const cardProps = (r: Result) => ({
     r, actives, stats: stats[r.c.cohort_id], hasStats: (name: string) => hasStats(r.c.cohort_id, name), pinned: shortlist.includes(r.c.cohort_id),
     // A cohort without a data dictionary has no variables to analyse: it can be
@@ -314,21 +342,21 @@ export default function CohortsV5() {
                         </div>
                         <SentenceLine line={l} first={i === 0} cohorts={cohorts} tree={tree} exclusions={exclusions} onChange={setLine}
                                       count={critCounts[l.id]} nCohorts={all.length} hasOthers={actives.some(a => a.id !== l.id)}
-                                      aiTerms={lineAi[l.id] || []} rejectedCount={userRejected(l.id)}
+                                      aiTerms={applied ? lineAi[l.id] || [] : []} rejectedCount={applied ? userRejected(l.id) : 0}
                                       onReject={t => reject(l.id, t)} onRestore={() => restoreTerms(l.id)} pool={() => poolWithout(l.id)} />
                       </div>
                     ))}
                     {lines.length === 0 && <div className="flex items-center gap-4"><div className="lab5-gutter" /><span className="opacity-60">I am looking for a study…</span></div>}
                   </div>
-                  <div className="relative mt-3 flex items-center gap-4">
+                  {unusedTypes.length > 0 && <div className="relative mt-3 flex items-center gap-4">
                     <div className="lab5-gutter">
-                      <button type="button" className="lab5-plus" aria-label="Add a criterion" aria-expanded={adding} onClick={() => setAdding(!adding)}><Plus size={26} /></button>
+                      <button type="button" className="lab5-plus" aria-label="Add a criterion" aria-expanded={adding && unusedTypes.length > 0} onClick={() => setAdding(!adding)}><Plus size={26} /></button>
                     </div>
                     <span className="text-sm opacity-60">{adding ? 'Choose the kind of criterion to add' : 'Add a criterion'}</span>
                     {adding && (
                       <Popover onClose={() => setAdding(false)} className="top-14 left-0 w-80">
                         <ul className="menu menu-sm p-1">
-                          {(Object.keys(LINE) as LineType[]).map(t => (
+                          {unusedTypes.map(t => (
                             <li key={t}>
                               <button type="button" onClick={() => { change(() => setLines(ls => [...ls, newLine(t)])); setAdding(false); }}>
                                 <span className="font-medium">{LINE[t].menu}</span>
@@ -339,7 +367,7 @@ export default function CohortsV5() {
                         </ul>
                       </Popover>
                     )}
-                  </div>
+                  </div>}
                 </>
               ) : (
                 <FreeText text={freeText} setText={setFreeText} parsed={parsed} actives={actives} counts={critCounts} nCohorts={all.length}
@@ -349,26 +377,9 @@ export default function CohortsV5() {
                           onReject={reject} />
               )}
 
-              <div className="mt-5 flex flex-wrap items-center gap-x-5 gap-y-1 text-sm">
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input type="checkbox" className="checkbox checkbox-sm" checked={aiOff} onChange={e => setAiOff(e.target.checked)} />
-                  Turn off AI query expansion
-                </label>
-                {!aiOff && (
-                  <span className="opacity-70" aria-live="polite">
-                    {aiState.busy ? '✦ iCARE-AI is looking for related terms…'
-                      : aiState.error ? <span className="text-error">iCARE-AI is unavailable: {aiState.error}</span>
-                      : ai && (aiAdded || leftOut.length) ? <>
-                          {aiAdded ? `✦ iCARE-AI added ${aiAdded} related term${aiAdded === 1 ? '' : 's'}; what only they find is marked ✦` : '✦ iCARE-AI found nothing your criteria do not already find'}
-                          {leftOut.length > 0 && <span className="opacity-70" title={leftOut.join(', ')}> · left out {leftOut.length} suggestion{leftOut.length === 1 ? '' : 's'} that would change no result</span>}
-                        </>
-                      : question ? ''
-                      : mode === 'criteria' ? '✦ iCARE-AI proposes related terms for medication, measurement and keyword criteria'
-                      : '✦ iCARE-AI proposes related terms for your description'}
-                  </span>
-                )}
-                {hierAvailable === false && <span className="opacity-50 text-xs">Concept-hierarchy matching is unavailable on this server.</span>}
-              </div>
+              <AiExpansion busy={aiState.busy} error={aiState.error} hasCriteria={activesBase.length > 0} hasAnswer={!!baseAi}
+                           expansion={expansion} tried={tried} applied={applied} onApply={() => change(() => setAiApplied(true))} onUndo={() => change(() => setAiApplied(false))} />
+              {hierAvailable === false && <p className="mt-1 opacity-50 text-xs">Concept-hierarchy matching is unavailable on this server.</p>}
             </div>
           </div>
 
@@ -423,7 +434,7 @@ export default function CohortsV5() {
       </section>
 
       {shortlist.length > 0 && (
-        <ShortlistTray ids={shortlist} onRemove={togglePin} onClear={() => setShortlist([])} onCompare={() => setComparing(true)} onDcr={addShortlistToDcr} />
+        <ShortlistTray ids={shortlist} onRemove={togglePin} onClear={() => setShortlist([])} onCompare={() => setComparing(true)} onDcr={createDcr} />
       )}
       {noDictNotice && (
         <div className="modal modal-open" role="alertdialog" aria-modal="true" aria-labelledby="nodict-title" onClick={() => setNoDictNotice(null)}>
@@ -472,6 +483,9 @@ export default function CohortsV5() {
         .lab5-blank { font-weight: 500; color: oklch(var(--p)); border-bottom: 2px solid currentColor; padding: 0 .1em; text-align: left; }
         .lab5-blank[data-empty='1'] { color: inherit; opacity: .45; border-bottom-style: dashed; font-weight: 300; }
         .lab5-blank:hover { opacity: 1; }
+        .lab5-conj { font-weight: 400; opacity: .75; border-bottom: 1px dotted currentColor; line-height: 1.2; }
+        .lab5-conj:hover { opacity: 1; color: oklch(var(--p)); }
+        .lab5-stack { display: grid; grid-template-columns: auto 1fr; column-gap: .4em; align-items: baseline; }
         .lab5 button:focus-visible, .lab5-card:focus-visible { outline: 2px solid oklch(var(--p)); outline-offset: 3px; }
         .lab5-gutter { width: 52px; flex-shrink: 0; display: flex; justify-content: center; }
         .lab5-plus { width: 52px; height: 52px; border-radius: 999px; display: grid; place-items: center; background: oklch(var(--p)); color: oklch(var(--pc)); box-shadow: 0 2px 8px rgba(0,0,0,.15); }
@@ -497,6 +511,53 @@ export default function CohortsV5() {
 }
 
 // ---------------------------------------------------------- shared bits
+
+interface Expansion { moreFull: number; moreMet: number; useful: boolean; terms: {text: string; terms: string[]}[]; }
+
+/** iCARE-AI's query expansion, tried in the background: a button when it would
+ * find more cohorts (with what it adds), a quiet line when it would not (the
+ * terms it tried on hover), and, once applied, what it changed and Undo. */
+function AiExpansion({busy, error, hasCriteria, hasAnswer, expansion, tried, applied, onApply, onUndo}: {
+  busy: boolean; error?: string; hasCriteria: boolean; hasAnswer: boolean; expansion: Expansion; tried: string[]; applied: boolean; onApply: () => void; onUndo: () => void;
+}) {
+  if (!hasCriteria) return null;
+  const {moreFull, moreMet, terms} = expansion;
+  const gain = moreFull > 0 ? `${moreFull} more cohort${moreFull === 1 ? '' : 's'} meet${moreFull === 1 ? 's' : ''} every criterion`
+    : `${moreMet} cohort${moreMet === 1 ? '' : 's'} meet${moreMet === 1 ? 's' : ''} more of your criteria`;
+  const details = terms.length
+    ? terms.map(t => <span key={t.text} className="mr-3"><span className="opacity-70">{t.text}</span> + {t.terms.join(', ')}</span>)
+    : <span>variables iCARE-AI&apos;s catalogue search finds for your criteria</span>;
+  if (applied) {
+    return (
+      <div className="mt-4 text-sm" aria-live="polite">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-violet-700 dark:text-violet-300 font-medium">✦ Criteria expanded by iCARE-AI: {gain}.</span>
+          <button type="button" className="btn btn-xs btn-ghost border-base-300" onClick={onUndo}>Undo</button>
+        </div>
+        <div className="text-xs opacity-70 mt-0.5">What only the expansion finds is marked ✦. Added: {details}</div>
+      </div>
+    );
+  }
+  if (busy) return <p className="mt-4 text-xs opacity-50" aria-live="polite">✦ Checking whether iCARE-AI can widen your criteria…</p>;
+  if (error) return <p className="mt-4 text-xs opacity-50" title={error}>✦ iCARE-AI could not be reached, so no expansion was tried.</p>;
+  if (!hasAnswer) return null;
+  if (expansion.useful) {
+    return (
+      <div className="mt-4" aria-live="polite">
+        <button type="button" className="btn btn-sm gap-2 border-violet-300 bg-violet-50 text-violet-800 hover:bg-violet-100 hover:border-violet-400 dark:bg-violet-950 dark:text-violet-200 dark:border-violet-700" onClick={onApply}>
+          ✦ Use AI to expand the criteria ({gain})
+        </button>
+        <div className="text-xs opacity-60 mt-1 max-w-2xl">It would add {details}</div>
+      </div>
+    );
+  }
+  return (
+    <p className="mt-4 text-xs opacity-45 w-fit cursor-help" aria-live="polite"
+       title={tried.length ? `iCARE-AI tried these related terms; none finds more cohorts:\n${tried.join('\n')}` : 'iCARE-AI proposed no related terms beyond your criteria, and its catalogue search found nothing more.'}>
+      No useful AI expansion found
+    </p>
+  );
+}
 
 /** iCARE-AI's related terms for one criterion: each with the cohorts it adds, removable. */
 function AiTerms({terms, adds, onReject, rejectedCount, onRestore, className = ''}: {
@@ -662,22 +723,49 @@ function SentenceLine({line, first, cohorts, tree, exclusions, onChange, count, 
   const def = LINE[line.type];
   const label = (v: string) => line.type === 'icd' ? (tree.nodes.get(v)?.label || tree.nodes.get(v)?.code || v)
     : line.type === 'design' ? DESIGN_LABEL[v as DesignKey] : line.type === 'size' ? fmt(+v) : valueLabel(v);
+  const prefix = <>{first && <span>I am looking for a study</span>}<span>{first ? def.first : def.next}</span></>;
+  const last = Math.max(0, line.values.length - 1);
+  // Every value opens the menu of the criterion; the caret sits on the last one.
+  const blank = (v: string | undefined, i: number) => (
+    <button key={`b${i}`} type="button" className="lab5-blank justify-self-start" data-empty={v === undefined ? '1' : '0'} aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen(!open)}>
+      {v === undefined ? def.blank : label(v)}{i === last && <> <span aria-hidden className="text-[.6em] align-middle">▾</span></>}
+    </button>
+  );
+  // "or" / "and" between the values: click to switch the whole criterion.
+  const conj = (
+    <button type="button" className="lab5-conj" onClick={() => onChange({...line, mode: line.mode === 'all' ? 'any' : 'all'})}
+            title={line.mode === 'all' ? 'Every one of these. Click for “or”: any one of them.' : 'Any one of these. Click for “and”: every one of them.'}>
+      {line.mode === 'all' ? 'and' : 'or'}
+    </button>
+  );
+  const stacked = line.mode === 'all' && line.values.length > 1;
   return (
     <div className="flex flex-col">
-      <div className="lab5-line">
-        {first && <span>I am looking for a study</span>}
-        <span>{first ? def.first : def.next}</span>
-        <span className="relative">
-          <button type="button" className="lab5-blank" data-empty={line.values.length ? '0' : '1'} aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen(!open)}>
-            {line.values.length ? line.values.map(label).join(line.mode === 'all' ? ' and ' : ' or ') : def.blank} <span aria-hidden className="text-[.6em] align-middle">▾</span>
-          </button>
-          {open && (
-            <Popover onClose={() => setOpen(false)} className="top-full mt-2 left-0 w-[min(46rem,92vw)]">
-              <Picker line={line} cohorts={cohorts} tree={tree} exclusions={exclusions} pool={pool()} onChange={onChange} onDone={() => setOpen(false)} />
-            </Popover>
-          )}
-        </span>
-        {line.type === 'size' && <span>participants</span>}
+      <div className="relative">
+        {stacked ? (
+          // "and": each further value on its own line, under the first one.
+          <div className="lab5-stack">
+            <span className="lab5-line">{prefix}</span>
+            {blank(line.values[0], 0)}
+            {line.values.slice(1).map((v, i) => (
+              <React.Fragment key={v}>
+                <span className="justify-self-end">{conj}</span>
+                {blank(v, i + 1)}
+              </React.Fragment>
+            ))}
+          </div>
+        ) : (
+          <div className="lab5-line">
+            {prefix}
+            {line.values.length ? line.values.map((v, i) => <React.Fragment key={v}>{i > 0 && conj}{blank(v, i)}</React.Fragment>) : blank(undefined, 0)}
+            {line.type === 'size' && <span>participants</span>}
+          </div>
+        )}
+        {open && (
+          <Popover onClose={() => setOpen(false)} className="top-full mt-2 left-0 w-[min(46rem,92vw)]">
+            <Picker line={line} cohorts={cohorts} tree={tree} exclusions={exclusions} pool={pool()} onChange={onChange} onDone={() => setOpen(false)} />
+          </Popover>
+        )}
       </div>
       {line.values.length > 0 && (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 -mt-0.5 mb-1">
@@ -789,12 +877,17 @@ function Cloud({domain, cohorts, exclusions, pool, selected, onToggle}: {domain:
   const vocab = useMemo(() => phraseVocabulary(cohorts, domain, exclusions).filter(p => p.status === 'shown'), [cohorts, domain, exclusions]);
   const [q, setQ] = useState('');
   const [kind, setKind] = useState<'all' | '1' | '2' | '3' | 'concept'>('all');
+  // Recorded data: narrow the cloud to the items of one OMOP domain (a picked
+  // item still matches its variables in every domain).
+  const [sub, setSub] = useState<SubDomain | 'all'>('all');
+  const subCounts = useMemo(() => SUB_DOMAINS.map(d => [d, vocab.filter(p => p.subDomains[d]).length] as const).filter(([, n]) => n > 0), [vocab]);
   const shown = useMemo(() => {
     const d = q.trim().toLowerCase(), fq = foldKey(d);
     const f = vocab.filter(p => (kind === 'all' || (kind === 'concept' ? p.kind === 'concept' : p.kind !== 'concept' && String(p.words) === kind))
+      && (sub === 'all' || !!p.subDomains[sub])
       && (!d || (fq && p.key.includes(fq)) || p.variants.some(v => v.text.toLowerCase().includes(d))));
     return f.slice(0, d ? 300 : 160).sort((a, b) => a.text.localeCompare(b.text));
-  }, [vocab, q, kind]);
+  }, [vocab, q, kind, sub]);
   // A selected value: the text of the item when it was picked; one item per key.
   const selByKey = useMemo(() => new Map(selected.map(s => [rootKey(domain, foldKey(valueLabel(s))), s])), [selected, domain]);
   const selWords = useMemo(() => new Set(selected.flatMap(s => wordsOf(valueLabel(s)))), [selected]);
@@ -811,6 +904,17 @@ function Cloud({domain, cohorts, exclusions, pool, selected, onToggle}: {domain:
           ))}
         </div>
       </div>
+      {domain === 'records' && subCounts.length > 1 && (
+        <div className="flex flex-wrap items-center gap-1.5 px-4 pb-2" role="group" aria-label="OMOP domains">
+          <span className="text-xs opacity-60 mr-1">Domain:</span>
+          {([['all', vocab.length] as const, ...subCounts]).map(([d, n]) => (
+            <button key={d} type="button" aria-pressed={sub === d} onClick={() => setSub(d)}
+                    className={`btn btn-xs gap-1 ${sub === d ? 'btn-neutral' : 'btn-ghost border-base-300'}`}>
+              {d === 'all' ? 'All' : d}<span className="font-normal opacity-70 tabular-nums">{n}</span>
+            </button>
+          ))}
+        </div>
+      )}
       {selected.length > 0 && (
         <div className="flex flex-wrap gap-1 px-4 pb-2">
           {selected.map(s => <button key={s} type="button" className="badge badge-primary gap-1" onClick={() => onToggle(s)}>{valueLabel(s)} <X size={10} /></button>)}
@@ -829,6 +933,7 @@ function Cloud({domain, cohorts, exclusions, pool, selected, onToggle}: {domain:
           const title = [
             `${concept ? 'Standardized concept' : 'Phrase'}: ${p.vars} variable${p.vars === 1 ? '' : 's'} in ${studies(p.cohorts)}`,
             `From the ${p.sources.map(x => SOURCE_TEXT[x]).join(', ')}`,
+            domain === 'records' ? `Domains: ${SUB_DOMAINS.filter(d => p.subDomains[d]).map(d => `${d} ${p.subDomains[d]}`).join(', ')}` : '',
             others.length ? `Also written: ${others.slice(0, 8).map(v => `${v.text} (${studies(v.cohorts)})`).join(', ')}${others.length > 8 ? ` and ${others.length - 8} more` : ''}` : '',
           ].filter(Boolean).join('\n');
           const inPool = pool ? p.cohortIds.filter(id => pool.has(id)).length : undefined;
@@ -891,27 +996,71 @@ function IcdList({tree, cohorts, pool, selected, onToggle}: {tree: Icd10Tree; co
 
 // ------------------------------------------------------------------ cards
 
+type InfoTab = 'objective' | 'morbidity' | 'criteria' | 'interventions' | 'outcomes';
+const INFO_TABS: [InfoTab, string][] = [['objective', 'Objective'], ['morbidity', 'Morbidity'], ['criteria', 'Inclusion & exclusion'], ['interventions', 'Interventions'], ['outcomes', 'Outcomes']];
+
+/** Has the cohort anything to show under this tab of its card? */
+function infoHas(c: Cohort, t: InfoTab, icd: unknown[]): boolean {
+  switch (t) {
+    case 'objective': return has(c.study_objective);
+    case 'morbidity': return has(c.morbidity) || icd.length > 0;
+    case 'criteria': return [...INCLUSION, ...EXCLUSION].some(([f]) => has(c[f]));
+    case 'interventions': return has(c.interventions) || has(c.comparator);
+    case 'outcomes': return has(c.primary_outcome_spec) || has(c.secondary_outcome_spec);
+  }
+}
+
+/** A row of tabs inside a card; clicking them does not open the study. */
+function CardTabs<T extends string>({tabs, value, onChange, label, pills = false}: {
+  tabs: {id: T; label: React.ReactNode; title?: string; disabled?: boolean}[]; value: T; onChange: (t: T) => void; label: string; pills?: boolean;
+}) {
+  return (
+    <div role="tablist" aria-label={label} className={`flex flex-wrap ${pills ? 'gap-1' : 'gap-x-3 gap-y-0.5 border-b border-base-300'}`} onClick={e => e.stopPropagation()}>
+      {tabs.map(t => {
+        const on = t.id === value;
+        return (
+          <button key={t.id} type="button" role="tab" aria-selected={on} disabled={t.disabled} title={t.title} onClick={() => onChange(t.id)}
+                  className={pills
+                    ? `inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs border max-w-[12rem] ${on ? 'bg-base-content text-base-100 border-base-content' : 'border-base-300 hover:border-base-content/40'}`
+                    : `text-xs py-1 -mb-px border-b-2 whitespace-nowrap ${on ? 'border-primary font-semibold' : 'border-transparent opacity-70 hover:opacity-100'} disabled:opacity-30 disabled:cursor-default`}>
+            {t.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/** A study as a card: who and how many at the top, then tabs with what the
+ * study is about, and, when there are criteria, tabs with how it meets each
+ * (its matching variables and their charts; all of them at once by default). */
 function CohortCard({r, actives, stats, hasStats, pinned, onPin, onOpen, onVar, onChart}: {
   r: Result; actives: Active[]; stats?: Set<string> | 'loading'; hasStats: (name: string) => boolean; pinned: boolean;
   onPin: () => void; onOpen: () => void; onVar: (name: string) => void; onChart: (name: string) => void;
 }) {
   const c = r.c;
   const n = participants(c);
-  const icdTerms = Array.from(new Set(cohortIcd10Entries(c).map(e => e.term).filter(Boolean)));
+  const icd = cohortIcd10Entries(c);
   const nVars = Object.keys(c.variables || {}).length;
   const noDict = nVars === 0;
-  const mappedPct = nVars ? Math.round((1 - unmappedShare(c)) * 100) : 0;
   const vtName = `card-${c.cohort_id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
   const border = !actives.length ? 'border-base-300' : r.band === 'full' ? (r.viaAi ? 'border-violet-400' : 'border-emerald-500') : r.band === 'near' ? 'border-amber-400' : 'border-base-300';
-  const charted: PhraseHit[] = [];
-  actives.forEach(a => r.evals[a.id].vars.forEach(v => { if (hasStats(v.name) && !charted.some(x => x.name === v.name)) charted.push(v); }));
   const missingActive = r.band === 'near' ? actives.find(a => a.id === r.missing[0]) : undefined;
   const bound = actives.length ? participantsBound(r, actives) : null;
+  const [info, setInfo] = useState<InfoTab>(() => INFO_TABS.find(([t]) => infoHas(c, t, icd))?.[0] || 'objective');
+  const [crit, setCrit] = useState<string>('all');
+  const critTab = crit === 'all' || actives.some(a => a.id === crit) ? crit : 'all';
+  const shownActives = critTab === 'all' ? actives : actives.filter(a => a.id === critTab);
+  const charted: PhraseHit[] = [];
+  shownActives.forEach(a => r.evals[a.id].vars.forEach(v => { if (hasStats(v.name) && !charted.some(x => x.name === v.name)) charted.push(v); }));
+  const years = [yearOf(c.study_start), yearOf(c.study_end)].some(Boolean) ? `${yearOf(c.study_start) ?? '?'}–${yearOf(c.study_end) ?? '…'}` : '';
+  const tag = 'badge badge-sm bg-blue-100 text-blue-900 border-blue-200';
 
   return (
-    <div role="button" tabIndex={0} onClick={onOpen} onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onOpen(); } }}
-         className={`lab5-card bg-base-100 rounded-2xl border-2 ${border} shadow-sm hover:shadow-md transition-shadow p-5 flex flex-col gap-3 cursor-pointer min-w-0 min-h-[20rem] ${noDict ? 'opacity-55 grayscale' : ''}`}
+    <div role="button" tabIndex={0} onClick={onOpen} onKeyDown={e => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); onOpen(); } }}
+         className={`lab5-card bg-base-100 rounded-2xl border-2 ${border} shadow-sm hover:shadow-md transition-shadow p-5 flex flex-col gap-3 cursor-pointer min-w-0 ${noDict ? 'opacity-55 grayscale' : ''}`}
          style={{viewTransitionName: vtName} as React.CSSProperties} aria-label={`${c.cohort_id}, open the study`}>
+      {/* Who and how many */}
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
           <h3 className="text-xl font-semibold leading-tight truncate">{c.cohort_id}</h3>
@@ -941,15 +1090,19 @@ function CohortCard({r, actives, stats, hasStats, pinned, onPin, onOpen, onVar, 
         </div>
       </div>
 
-      <div className="flex flex-wrap gap-1 items-center text-xs">
-        {c.morbidity && <span className="badge badge-ghost badge-sm max-w-full truncate">{c.morbidity}</span>}
-        {c.study_design && <span className="badge badge-ghost badge-sm">{c.study_design}</span>}
-        {n && <span className="badge badge-ghost badge-sm gap-1"><Users size={11} />{fmt(n)}</span>}
-        {c.eda_version && <span className="badge badge-sm" style={{backgroundColor: '#dbeafe', color: '#1e3a8a', border: '1px solid #bfdbfe'}}>{c.eda_version === 'v1' ? 'variable profiling v1' : `variable profiling ${c.eda_version}`}</span>}
-        {c.shuffled_sample_generated_at && <span className="badge badge-sm" style={{backgroundColor: '#dbeafe', color: '#1e3a8a', border: '1px solid #bfdbfe'}}>shuffled sample</span>}
-        {noDict && <span className="badge badge-sm badge-outline">no data dictionary</span>}
-        {!actives.length && icdTerms.slice(0, 3).map(t => <span key={t} className="badge badge-sm bg-amber-100 text-amber-800 border-amber-200">{t}</span>)}
-        {!actives.length && icdTerms.length > 3 && <span className="text-xs opacity-60">+{icdTerms.length - 3}</span>}
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
+        <span className="inline-flex items-center gap-1.5" title="Participants"><Users size={14} className="opacity-60" /><b className="tabular-nums">{n ? fmt(n) : '–'}</b> participants</span>
+        <span className="inline-flex items-center gap-1.5" title={noDict ? 'The owners have not uploaded the data dictionary' : 'Variables in the data dictionary'}>
+          <Database size={14} className="opacity-60" />{noDict ? <span className="opacity-70">no data dictionary</span> : <><b className="tabular-nums">{fmt(nVars)}</b> variables</>}
+        </span>
+        {years && <span className="opacity-60 tabular-nums" title="Study period">{years}</span>}
+        {c.study_design && <span className="badge badge-ghost badge-sm max-w-[14rem] truncate" title={`Study design: ${c.study_design}`}>{c.study_design}</span>}
+        {(c.eda_version || c.shuffled_sample_generated_at) && (
+          <span className="flex gap-1">
+            {c.eda_version && <span className={tag}>variable profiling{c.eda_version === 'v1' ? ' v1' : ` ${c.eda_version}`}</span>}
+            {c.shuffled_sample_generated_at && <span className={tag}>shuffled sample</span>}
+          </span>
+        )}
       </div>
 
       <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
@@ -957,26 +1110,56 @@ function CohortCard({r, actives, stats, hasStats, pinned, onPin, onOpen, onVar, 
         <AgeScale raw={c.age_group_inclusion} />
       </div>
 
-      {bound && (
-        <div className="text-xs rounded-lg bg-base-200 px-3 py-1.5" title={`${bound.parts.map(p => `${p.criterion}: ${p.variable}, ${fmt(p.count)} values`).join('\n')}${bound.capped ? '\nCapped at the number of participants.' : ''}\nThe best-recorded matching variable per criterion; the smallest of those counts. Fewer participants may have all of them together.`}>
-          <span className="font-semibold">At most {fmt(bound.value)}</span> participants can have {bound.parts.length > 1 ? `all ${bound.parts.length} measures` : 'this measure'} recorded
+      {/* What the study is about */}
+      <div>
+        <CardTabs label="About the study" value={info} onChange={setInfo}
+                  tabs={INFO_TABS.map(([t, l]) => ({id: t, label: l, disabled: !infoHas(c, t, icd), title: infoHas(c, t, icd) ? undefined : 'Not reported'}))} />
+        <div className="h-28 overflow-y-auto pt-2 text-xs leading-relaxed cursor-auto" onClick={e => e.stopPropagation()}>
+          {!infoHas(c, info, icd) ? <p className="opacity-60">Not reported.</p>
+            : info === 'objective' ? <p>{c.study_objective}</p>
+            : info === 'morbidity' ? (
+              <>
+                {has(c.morbidity) && <p className="mb-1.5">{c.morbidity}</p>}
+                {icd.length > 0 && (
+                  <div className="flex flex-wrap gap-1">
+                    <span className="opacity-60 mr-1">ICD-10:</span>
+                    {icd.map(e => <span key={e.key} className="badge badge-sm bg-amber-100 text-amber-800 border-amber-200">{e.term}{e.code ? ` · ${e.code}` : ''}</span>)}
+                  </div>
+                )}
+              </>
+            )
+            : info === 'criteria' ? (
+              <>
+                {INCLUSION.some(([f]) => has(c[f])) && <><div className="font-semibold opacity-70 mb-0.5">Inclusion</div><Fields c={c} fields={INCLUSION} /></>}
+                {EXCLUSION.some(([f]) => has(c[f])) && <><div className="font-semibold opacity-70 mt-2 mb-0.5">Exclusion</div><Fields c={c} fields={EXCLUSION} /></>}
+              </>
+            )
+            : info === 'interventions' ? <Fields c={c} fields={[['interventions', 'Intervention'], ['comparator', 'Comparator']]} />
+            : <Fields c={c} fields={[['primary_outcome_spec', 'Primary'], ['secondary_outcome_spec', 'Secondary']]} />}
         </div>
-      )}
-
-      {actives.length === 0 ? (
-        <p className="text-sm opacity-75 line-clamp-4">{c.study_objective || c.study_population || 'No study objective recorded.'}</p>
-      ) : (
-        <div className="flex flex-col gap-2 text-sm" onClick={e => e.stopPropagation()}>
-          {actives.map(a => <Matches key={a.id} active={a} e={r.evals[a.id]} c={c} stats={stats} hasStats={hasStats} onVar={onVar} />)}
-        </div>
-      )}
-
-      {charted.length > 0 && <Thumbs cohortId={c.cohort_id} vars={charted} onChart={onChart} />}
-
-      <div className="mt-auto flex justify-between text-[11px] opacity-60 pt-1">
-        <span>{nVars ? `${fmt(nVars)} variables · ${mappedPct}% mapped to standard concepts` : 'No data dictionary uploaded'}</span>
-        <span>{[yearOf(c.study_start), yearOf(c.study_end)].some(Boolean) ? `${yearOf(c.study_start) ?? '?'}–${yearOf(c.study_end) ?? '…'}` : ''}</span>
       </div>
+
+      {/* How it meets the criteria */}
+      {actives.length > 0 && (
+        <div className="flex flex-col gap-2 border-t border-base-300 pt-3" onClick={e => e.stopPropagation()}>
+          {bound && (
+            <div className="text-xs rounded-lg bg-base-200 px-3 py-1.5" title={`${bound.parts.map(p => `${p.criterion}: ${p.variable}, ${fmt(p.count)} values`).join('\n')}${bound.capped ? '\nCapped at the number of participants.' : ''}\nThe best-recorded matching variable per criterion; the smallest of those counts. Fewer participants may have all of them together.`}>
+              <span className="font-semibold">At most {fmt(bound.value)}</span> participants can have {bound.parts.length > 1 ? `all ${bound.parts.length} measures` : 'this measure'} recorded
+            </div>
+          )}
+          {actives.length > 1 && (
+            <CardTabs label="Your criteria" value={critTab} onChange={setCrit} pills
+                      tabs={[{id: 'all', label: 'All criteria'}, ...actives.map(a => {
+                        const s = r.evals[a.id].status;
+                        return {id: a.id, title: `${a.short}: ${a.text} — ${STATUS_WORD[s]}`, label: <><span className={`w-2 h-2 rounded-full shrink-0 ${STATUS_CLS[s]}`} /><span className="truncate">{a.text}</span></>};
+                      })]} />
+          )}
+          <div className="flex flex-col gap-2 text-sm cursor-auto">
+            {shownActives.map(a => <Matches key={a.id} active={a} e={r.evals[a.id]} c={c} stats={stats} hasStats={hasStats} onVar={onVar} />)}
+          </div>
+          {charted.length > 0 && <Thumbs key={critTab} cohortId={c.cohort_id} vars={charted} onChart={onChart} />}
+        </div>
+      )}
     </div>
   );
 }
@@ -1061,7 +1244,7 @@ const Hl = ({text, term}: {text: string; term: string}) => {
 
 function ShortlistTray({ids, onRemove, onClear, onCompare, onDcr}: {ids: string[]; onRemove: (id: string) => void; onClear: () => void; onCompare: () => void; onDcr: () => void}) {
   return (
-    <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-30 bg-base-100 border border-base-300 shadow-xl rounded-2xl px-4 py-3 flex flex-wrap items-center gap-3 max-w-[min(64rem,95vw)]" role="region" aria-label="Analysis basket">
+    <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-30 bg-base-100 border-2 border-primary/60 ring-4 ring-base-content/5 shadow-[0_8px_30px_rgba(0,0,0,0.18)] rounded-2xl px-4 py-3 flex flex-wrap items-center gap-3 max-w-[min(64rem,95vw)]" role="region" aria-label="Analysis basket">
       <span className="text-sm font-semibold flex items-center gap-1.5"><ShoppingCart size={16} className="text-primary" /> Analysis basket</span>
       <div className="flex flex-wrap gap-1">
         {ids.map(id => (
@@ -1070,7 +1253,7 @@ function ShortlistTray({ids, onRemove, onClear, onCompare, onDcr}: {ids: string[
       </div>
       <div className="flex items-center gap-2 ml-auto">
         <button type="button" className="btn btn-sm btn-primary gap-1" disabled={ids.length < 2} onClick={onCompare} title={ids.length < 2 ? 'Put at least two cohorts in the basket to compare them' : 'Compare side by side'}><Columns size={14} /> Compare {ids.length}</button>
-        <button type="button" className="btn btn-sm" onClick={onDcr} title="Check out: add the cohorts in the basket (their matching variables, or all when there are no criteria) to the data clean room">Check out to data clean room</button>
+        <button type="button" className="btn btn-sm btn-outline btn-primary" onClick={onDcr} title="Put the cohorts in the basket (their matching variables, or all when there are no criteria) in a data clean room, and open the wizard">Create a Data Clean Room</button>
         <button type="button" className="btn btn-sm btn-ghost" onClick={onClear}>Clear</button>
       </div>
     </div>
@@ -1168,7 +1351,7 @@ function CompareView({rows, actives, hasStats, onVar, onClose, onOpen, onRemove}
           </table>
         </div>
         <footer className="px-6 py-3 border-t border-base-300 text-xs opacity-70">
-          Data access goes through the data clean room: check out the basket from the tray, then use “Create a Data Clean Room” at the top. <Link className="link" href="/dcrs">My DCRs</Link>
+          Data access goes through a data clean room: “Create a Data Clean Room” in the basket puts these cohorts in one and opens the wizard. <Link className="link" href="/dcrs">My DCRs</Link>
         </footer>
       </div>
     </div>
@@ -1266,6 +1449,59 @@ function VariableDetail({cohortId, name, v, onClose}: {cohortId: string; name: s
 }
 
 // ------------------------------------------------------------- overlay
+
+/** The study's variables at a glance, above its list: a button per OMOP domain
+ * and a small chart of the visits they were recorded at. Both filter the list. */
+function VariableFacets({c, domains, setDomains, visits, setVisits}: {
+  c: Cohort; domains: Set<string>; setDomains: (s: Set<string>) => void; visits: Set<string>; setVisits: (s: Set<string>) => void;
+}) {
+  const [allVisits, setAllVisits] = useState(false);
+  const vars = useMemo(() => Object.values(c.variables || {}), [c]);
+  const domainCounts = useMemo(() => {
+    const m = new Map<string, number>();
+    vars.forEach(v => { if (v.omop_domain) m.set(v.omop_domain, (m.get(v.omop_domain) || 0) + 1); });
+    return Array.from(m.entries()).sort((a, b) => b[1] - a[1]);
+  }, [vars]);
+  // Visits of the variables in the chosen domains, as the list filters them (the value as written).
+  const visitCounts = useMemo(() => {
+    const m = new Map<string, number>();
+    vars.forEach(v => { if (!domains.size || domains.has(v.omop_domain)) { const k = v.visits ?? ''; m.set(k, (m.get(k) || 0) + 1); } });
+    return Array.from(m.entries()).sort((a, b) => b[1] - a[1]);
+  }, [vars, domains]);
+  const toggle = (set: Set<string>, k: string, apply: (s: Set<string>) => void) => { const n = new Set(set); if (n.has(k)) n.delete(k); else n.add(k); apply(n); };
+  const max = Math.max(1, ...visitCounts.map(([, n]) => n));
+  const shownVisits = allVisits ? visitCounts : visitCounts.slice(0, 8);
+  return (
+    <div className="mb-4 flex flex-col gap-3">
+      <div className="flex flex-wrap gap-1.5" role="group" aria-label="OMOP domains">
+        <button type="button" className={`btn btn-xs ${domains.size === 0 ? 'btn-neutral' : 'btn-ghost border-base-300'}`} onClick={() => setDomains(new Set())}>All domains</button>
+        {domainCounts.map(([d, n]) => (
+          <button key={d} type="button" aria-pressed={domains.has(d)} className={`btn btn-xs gap-1 ${domains.has(d) ? 'btn-primary' : 'btn-ghost border-base-300'}`} onClick={() => toggle(domains, d, setDomains)}>
+            {d}<span className="opacity-70 font-normal tabular-nums">{fmt(n)}</span>
+          </button>
+        ))}
+      </div>
+      {visitCounts.length > 0 && (
+        <div className="max-w-2xl">
+          <div className="text-xs font-semibold opacity-70 mb-1">Variables by visit{domains.size ? ` (${Array.from(domains).join(', ')})` : ''} <span className="font-normal opacity-70">· click a bar to filter</span></div>
+          <div className="grid grid-cols-[minmax(6rem,14rem)_1fr_auto] gap-x-2 gap-y-0.5 items-center text-xs">
+            {shownVisits.map(([k, n]) => {
+              const on = visits.has(k);
+              return (
+                <button key={k || '—'} type="button" aria-pressed={on} onClick={() => toggle(visits, k, setVisits)} className={`contents group`} title={`${k.trim() || 'Not specified'}: ${fmt(n)} variable${n === 1 ? '' : 's'}`}>
+                  <span className={`truncate text-left ${on ? 'font-semibold text-primary' : 'opacity-80 group-hover:opacity-100'}`}>{k.trim() || 'Not specified'}</span>
+                  <span className="h-2.5 rounded-full bg-base-200 overflow-hidden"><span className={`block h-full rounded-full ${on ? 'bg-primary' : 'bg-violet-400 group-hover:bg-violet-500'}`} style={{width: `${(100 * n) / max}%`}} /></span>
+                  <span className="tabular-nums opacity-70 text-right">{fmt(n)}</span>
+                </button>
+              );
+            })}
+          </div>
+          {visitCounts.length > 8 && <button type="button" className="text-xs link link-hover opacity-70 mt-1" onClick={() => setAllVisits(!allVisits)}>{allVisits ? 'Fewer visits' : `+${visitCounts.length - 8} more visits`}</button>}
+        </div>
+      )}
+    </div>
+  );
+}
 
 const has = (x: unknown) => x !== undefined && x !== null && String(x).trim() !== '' && String(x).trim().toLowerCase() !== 'not applicable';
 
@@ -1422,6 +1658,7 @@ function StudyOverlay({r, actives, onClose, onVar, hasStats}: {r: Result; active
               <button type="button" className="btn btn-sm" disabled={!filtering} onClick={() => { setQ(''); resetFilters(); }} title="Clear the search and every filter">Clear</button>
             </div>
             <div className="overflow-y-auto px-6 py-4">
+              {nVars > 0 && <VariableFacets c={c} domains={domains} setDomains={setDomains} visits={visits} setVisits={setVisits} />}
               {nVars ? (
                 <VariablesList cohortId={c.cohort_id}
                                searchFilters={{searchQuery: q, searchMode: 'and', searchTerms: terms, searchScope: 'variables'}}

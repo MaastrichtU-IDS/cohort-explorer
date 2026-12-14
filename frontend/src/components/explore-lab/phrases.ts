@@ -1,5 +1,9 @@
 // Word clouds of the explore page (/cohorts-new), one per criterion type:
-// medication (OMOP Drug_Exposure), measurement, condition, observation.
+// medication (OMOP Drug_Exposure) and recorded data (every other variable:
+// measurements, conditions, observations, procedures, devices, and variables
+// without an OMOP domain). Studies do not file their variables in the OMOP
+// domains consistently ("heart failure" is a condition in one, an observation in
+// another), so these are one cloud; each item says which domains it comes from.
 //
 // Items, from the variables of every cohort in that domain:
 //   - 1-word phrases of the labels (stop words left out);
@@ -34,17 +38,23 @@ import {apiUrl} from '@/utils';
 import {matchingVars, visitOf} from './criteria';
 import {Tok, cleanSurface, containsKey, foldKey, foldWords, wordTokens} from './fold';
 
-export type DomainKey = 'drug' | 'measurement' | 'condition' | 'observation';
-export const DOMAIN_KEYS: DomainKey[] = ['drug', 'measurement', 'condition', 'observation'];
-export const DOMAIN_TITLE: Record<DomainKey, string> = {drug: 'Medication', measurement: 'Measurement', condition: 'Condition', observation: 'Observation'};
+export type DomainKey = 'drug' | 'records';
+export const DOMAIN_KEYS: DomainKey[] = ['drug', 'records'];
+export const DOMAIN_TITLE: Record<DomainKey, string> = {drug: 'Medication', records: 'Recorded data'};
 
-export function domainKeyOf(d?: string | null): DomainKey | null {
+export function domainKeyOf(d?: string | null): DomainKey {
+  return String(d || '').toLowerCase().startsWith('drug') ? 'drug' : 'records';
+}
+
+/** The OMOP domain of a recorded variable, as the cloud's buttons group them. */
+export type SubDomain = 'Measurement' | 'Condition' | 'Observation' | 'Other';
+export const SUB_DOMAINS: SubDomain[] = ['Measurement', 'Condition', 'Observation', 'Other'];
+export function subDomainOf(d?: string | null): SubDomain {
   const s = String(d || '').toLowerCase();
-  if (s.startsWith('drug')) return 'drug';
-  if (s.startsWith('measurement')) return 'measurement';
-  if (s.startsWith('condition')) return 'condition';
-  if (s.startsWith('observation') && !s.includes('period')) return 'observation';
-  return null;
+  if (s.startsWith('measurement')) return 'Measurement';
+  if (s.startsWith('condition')) return 'Condition';
+  if (s.startsWith('observation') && !s.includes('period')) return 'Observation';
+  return 'Other';
 }
 
 // Words that say when or how something was recorded, not what.
@@ -190,6 +200,7 @@ export interface Phrase {
   variants: Variant[];  // every way it is written, most widespread first
   merged: {key: string; text: string}[];  // items an admin merged into it
   topConcept?: {id: string; name: string; share: number};  // the concept most of its variables are mapped to
+  subDomains: Partial<Record<SubDomain, number>>;  // its variables per OMOP domain (recorded data)
 }
 
 const isCaps = (t: string) => t === t.toUpperCase() && /\p{Lu}{3}/u.test(t);
@@ -226,7 +237,7 @@ const variantsOf = (m: VariantAcc): Variant[] => Array.from(m.entries())
 // ----------------------------------------------------- admin merges (registry)
 
 export type Merges = Record<DomainKey, Record<string, string>>;
-export const NO_MERGES: Merges = {drug: {}, measurement: {}, condition: {}, observation: {}};
+export const NO_MERGES: Merges = {drug: {}, records: {}};
 let MERGES: Merges = NO_MERGES;
 
 /** The item a key was merged into (following merges of merges). */
@@ -245,16 +256,17 @@ export function groupKeys(domain: DomainKey, key: string): string[] {
 
 /** Every item of the domain's cloud, shown or not, most widespread first. */
 export function phraseVocabulary(cohorts: Record<string, Cohort>, domain: DomainKey, adminExcluded: string[] = [], merges: Record<string, string> = MERGES[domain] || {}): Phrase[] {
-  interface Acc { varIds: Set<string>; cohorts: Set<string>; variants: Map<string, {concept: boolean; cohorts: Set<string>; vars: number}>; forms: Set<'raw' | 'nostop'>; sources: Set<PhraseSource>; concepts: Map<string, {name: string; n: number}>; merged: {key: string; text: string}[]; }
+  interface Acc { varIds: Set<string>; cohorts: Set<string>; variants: Map<string, {concept: boolean; cohorts: Set<string>; vars: number}>; forms: Set<'raw' | 'nostop'>; sources: Set<PhraseSource>; concepts: Map<string, {name: string; n: number}>; merged: {key: string; text: string}[]; subs: Map<string, SubDomain>; }
   const acc = new Map<string, Acc>();
   for (const [id, c] of Object.entries(cohorts)) {
     for (const [name, v] of Object.entries(c.variables || {})) {
       if (domainKeyOf(v.omop_domain) !== domain) continue;
       const vid = `${id}\u0000${name}`;
       const cid = String(v.concept_id || v.omop_id || '').trim();
+      const sub = subDomainOf(v.omop_domain);
       for (const f of Array.from(variablePhrases(name, v))) {
-        const e = acc.get(f.key) || {varIds: new Set(), cohorts: new Set(), variants: new Map(), forms: new Set(), sources: new Set(), concepts: new Map(), merged: []};
-        e.varIds.add(vid); e.cohorts.add(id);
+        const e = acc.get(f.key) || {varIds: new Set(), cohorts: new Set(), variants: new Map(), forms: new Set(), sources: new Set(), concepts: new Map(), merged: [], subs: new Map()};
+        e.varIds.add(vid); e.cohorts.add(id); e.subs.set(vid, sub);
         f.forms.forEach(x => e.forms.add(x)); f.sources.forEach(x => e.sources.add(x));
         [f.label, f.concept].forEach(x => {
           if (!x) return;
@@ -273,7 +285,7 @@ export function phraseVocabulary(cohorts: Record<string, Cohort>, domain: Domain
     const to = rootKey(domain, from, merges);
     const a = acc.get(from), b = acc.get(to);
     if (!a || !b || a === b) return;
-    a.varIds.forEach(x => b.varIds.add(x)); a.cohorts.forEach(x => b.cohorts.add(x));
+    a.varIds.forEach(x => b.varIds.add(x)); a.cohorts.forEach(x => b.cohorts.add(x)); a.subs.forEach((v, k) => b.subs.set(k, v));
     a.forms.forEach(x => b.forms.add(x)); a.sources.forEach(x => b.sources.add(x));
     a.variants.forEach((va, k) => {
       const vb = b.variants.get(k);
@@ -300,6 +312,7 @@ export function phraseVocabulary(cohorts: Record<string, Cohort>, domain: Domain
       key, text, kind: concept ? 'concept' : words === 1 ? 'word' : 'ngram', words, tokens,
       forms: Array.from(e.forms), sources: Array.from(e.sources), cohorts: e.cohorts.size, cohortIds: Array.from(e.cohorts), vars,
       status: 'shown', variants, merged: e.merged, topConcept: top,
+      subDomains: Array.from(e.subs.values()).reduce((m, d) => ({...m, [d]: (m[d] || 0) + 1}), {} as Partial<Record<SubDomain, number>>),
     });
   });
 
@@ -390,15 +403,19 @@ export function termHits(c: Cohort, term: string, domain?: DomainKey | null): Ph
 // ----------------------------------------------------- admin settings
 
 export type Exclusions = Record<DomainKey, string[]>;
-export const NO_EXCLUSIONS: Exclusions = {drug: [], measurement: [], condition: [], observation: []};
+export const NO_EXCLUSIONS: Exclusions = {drug: [], records: []};
 export interface CloudSettings { excluded: Exclusions; merges: Merges; rejected: Exclusions; }
 
+// Before the recorded-data cloud there was one cloud per OMOP domain: what
+// admins chose there counts for recorded data (the server migrates it too).
+const LEGACY = ['measurement', 'condition', 'observation'];
 const settingsOf = (j: any): CloudSettings => {
-  const s = {
-    excluded: {...NO_EXCLUSIONS, ...(j?.admin_excluded || {})},
-    merges: {...NO_MERGES, ...(j?.merges || {})},
-    rejected: {...NO_EXCLUSIONS, ...(j?.rejected_merges || {})},
-  };
+  const lists = (o: any): Exclusions => ({
+    drug: o?.drug || [],
+    records: Array.from(new Set([...(o?.records || []), ...LEGACY.flatMap(d => o?.[d] || [])])),
+  });
+  const maps = (o: any): Merges => ({drug: o?.drug || {}, records: Object.assign({}, ...LEGACY.map(d => o?.[d] || {}), o?.records || {})});
+  const s = {excluded: lists(j?.admin_excluded), merges: maps(j?.merges), rejected: lists(j?.rejected_merges)};
   MERGES = s.merges;
   return s;
 };

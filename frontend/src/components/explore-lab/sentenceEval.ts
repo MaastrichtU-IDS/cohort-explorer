@@ -24,22 +24,20 @@ import {HierMap, hierarchyHits} from './hierarchy';
 
 // ------------------------------------------------------------ criteria lines
 
-export type LineType = 'icd' | 'drug' | 'measurement' | 'condition' | 'observation' | 'design' | 'size' | 'period' | 'country' | 'keyword';
+export type LineType = 'icd' | 'drug' | 'records' | 'design' | 'size' | 'period' | 'country' | 'keyword';
 export interface Line { id: string; type: LineType; values: string[]; mode: 'any' | 'all'; }
 
 export const LINE: Record<LineType, {first: string; next: string; blank: string; menu: string; short: string; single?: boolean}> = {
   icd: {first: 'focused on', next: 'focused on', blank: 'any condition', menu: 'Study focus (ICD-10)', short: 'Focus'},
   drug: {first: 'with medication', next: 'with medication', blank: 'any medication', menu: 'Medication', short: 'Medication'},
-  measurement: {first: 'that measures', next: 'that also measures', blank: 'anything', menu: 'Measurement', short: 'Measures'},
-  condition: {first: 'that records the condition', next: 'that records the condition', blank: 'any condition', menu: 'Recorded condition (variables)', short: 'Condition'},
-  observation: {first: 'that records', next: 'that also records', blank: 'any observation', menu: 'Observation (e.g. smoking, NYHA)', short: 'Records'},
+  records: {first: 'that records', next: 'that also records', blank: 'anything', menu: 'Recorded data (any variable)', short: 'Records'},
   design: {first: 'designed as', next: 'designed as', blank: 'any design', menu: 'Study design', short: 'Design'},
   size: {first: 'with at least', next: 'with at least', blank: 'any number of', menu: 'Number of participants', short: 'Size', single: true},
   period: {first: 'that started in or after', next: 'that started in or after', blank: 'any year', menu: 'Study start', short: 'Start', single: true},
   country: {first: 'based in', next: 'based in', blank: 'any country', menu: 'Country', short: 'Country'},
   keyword: {first: 'mentioning', next: 'mentioning', blank: 'a word or phrase', menu: 'Keyword anywhere', short: 'Keyword'},
 };
-export const CLOUD: Partial<Record<LineType, DomainKey>> = {drug: 'drug', measurement: 'measurement', condition: 'condition', observation: 'observation'};
+export const CLOUD: Partial<Record<LineType, DomainKey>> = {drug: 'drug', records: 'records'};
 export const SIZE_OPTIONS = ['100', '500', '1000', '2000', '5000', '10000', '50000'];
 export const YEAR_OPTIONS = ['1990', '2000', '2005', '2010', '2015', '2018', '2020'];
 

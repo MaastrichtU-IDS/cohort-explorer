@@ -1,8 +1,8 @@
 'use client';
 
 // Admin page: the word clouds of the explore page's sentence search
-// (/cohorts-new), one per criterion (medication, measurement, condition,
-// observation). Lists every item of each cloud (words, 2- and 3-word phrases of
+// (/cohorts-new), one per criterion: medication, and recorded data (every
+// other variable: measurements, conditions, observations, procedures…). Lists every item of each cloud (words, 2- and 3-word phrases of
 // the variable labels and value names, and standardized concept names; every
 // way an item is written counts as one item) with its counts, the ways it is
 // written, and whether it is shown, left out as redundant (a longer phrase
@@ -18,7 +18,7 @@ import AdminOnly from '@/components/AdminOnly';
 import {useCohorts} from '@/components/CohortsContext';
 import {Cohort} from '@/types';
 import {
-  CloudSettings, DOMAIN_KEYS, DOMAIN_TITLE, DomainKey, NO_EXCLUSIONS, NO_MERGES, Phrase, PhraseStatus, SOURCE_TEXT,
+  CloudSettings, DOMAIN_KEYS, DOMAIN_TITLE, DomainKey, NO_EXCLUSIONS, NO_MERGES, Phrase, PhraseStatus, SOURCE_TEXT, SUB_DOMAINS,
   fetchCloudSettings, mergeSuggestions, phraseVocabulary, setExclusion, setMerge,
 } from '@/components/explore-lab/phrases';
 import {foldKey} from '@/components/explore-lab/fold';
@@ -104,7 +104,7 @@ function WordClouds() {
           <p className="text-sm opacity-70 mt-1 max-w-3xl">
             The items offered for each criterion of the <Link className="link" href="/cohorts-new">explore page&apos;s sentence search</Link>: the words and the 2- and 3-word
             phrases of the variable labels and value names (as written, and with stop words removed), and the standardized concept names of the variables and their values,
-            from every cohort, by OMOP domain. The ways a term is written (case, punctuation, hyphens, plurals) are one item. It is shown as its standardized concept name when
+            from every cohort: medication, and recorded data (every other OMOP domain, and variables without one). The ways a term is written (case, punctuation, hyphens, plurals) are one item. It is shown as its standardized concept name when
             it has one, otherwise as most studies write it. An item is left out as redundant when a longer phrase that contains it has the same counts. What you exclude or
             merge here applies to everyone. Merging an item into another makes both find the variables of each.
           </p>
@@ -181,7 +181,7 @@ function WordClouds() {
                   <tr key={p.key} className={p.status === 'shown' ? '' : 'opacity-70'}>
                     <td>
                       <span className={p.kind === 'concept' ? 'inline-block border border-base-content/25 bg-base-200 rounded-md px-1.5 shadow-sm' : ''}>{p.text}</span>
-                      <div className="text-[11px] opacity-60">from the {p.sources.map(x => SOURCE_TEXT[x]).join(', ')}</div>
+                      <div className="text-[11px] opacity-60">from the {p.sources.map(x => SOURCE_TEXT[x]).join(', ')}{domain === 'records' ? ` · ${SUB_DOMAINS.filter(d => p.subDomains[d]).map(d => `${d} ${p.subDomains[d]}`).join(', ')}` : ''}</div>
                       {p.merged.length > 0 && (
                         <div className="flex flex-wrap gap-1 mt-1">
                           {p.merged.map(m => (

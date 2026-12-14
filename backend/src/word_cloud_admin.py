@@ -4,7 +4,9 @@ have changed in them: the phrases they excluded, the items they merged (e.g.
 
 The clouds themselves are computed in the browser from the variable labels of
 every cohort (frontend/src/components/explore-lab/phrases.ts), one per criterion
-type (medication, measurement, condition, observation). Phrases that only repeat
+type: medication ("drug") and recorded data ("records": every other variable).
+Lists stored for the former per-domain clouds (measurement, condition,
+observation) are read as recorded data, and saved that way on the next change. Phrases that only repeat
 a longer one are dropped there automatically ("redundant"); this module keeps the
 other exclusion list, "admin excluded", chosen by hand on /word-clouds, and the
 merges. Items are named by their folded key (lower case, no punctuation, no
@@ -37,7 +39,8 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
-DOMAINS = ("drug", "measurement", "condition", "observation")
+DOMAINS = ("drug", "records")
+LEGACY = ("measurement", "condition", "observation")  # now part of "records"
 _lock = threading.Lock()
 
 
@@ -61,10 +64,20 @@ def _read() -> dict[str, Any]:
     excluded = raw.get("admin_excluded", {}) or {}
     merges = raw.get("merges", {}) or {}
     rejected = raw.get("rejected_merges", {}) or {}
+
+    def parts(d: str) -> tuple[str, ...]:
+        return (*LEGACY, d) if d == "records" else (d,)
+
+    def merged_map(d: str) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for part in parts(d):
+            out.update({str(k).lower(): str(v).lower() for k, v in (merges.get(part) or {}).items() if k and v and k != v})
+        return out
+
     return {
-        "admin_excluded": {d: _keys(excluded.get(d)) for d in DOMAINS},
-        "merges": {d: {str(k).lower(): str(v).lower() for k, v in (merges.get(d) or {}).items() if k and v and k != v} for d in DOMAINS},
-        "rejected_merges": {d: _keys(rejected.get(d)) for d in DOMAINS},
+        "admin_excluded": {d: _keys([p for part in parts(d) for p in (excluded.get(part) or [])]) for d in DOMAINS},
+        "merges": {d: merged_map(d) for d in DOMAINS},
+        "rejected_merges": {d: _keys([p for part in parts(d) for p in (rejected.get(part) or [])]) for d in DOMAINS},
     }
 
 
