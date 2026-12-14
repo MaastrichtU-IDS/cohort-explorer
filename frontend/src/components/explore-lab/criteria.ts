@@ -10,6 +10,7 @@
 import {Cohort, Variable} from '@/types';
 import {parseAgeRange} from '@/utils/parseAgeRange';
 import {cohortIcd10Entries} from '@/components/Icd10FilterTree';
+import {foldWords} from './fold';
 
 export type Status = 'met' | 'partial' | 'missed' | 'unknown';
 export type VisitReq = 'any' | 'baseline' | 'followup' | 'both';
@@ -58,10 +59,9 @@ export interface CohortResult {
 
 // ---------------------------------------------------------------- text helpers
 
-export const compact = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
-const spaced = (s: string) => ' ' + s
-  .replace(/([a-z])([A-Z])/g, '$1 $2')
-  .toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim() + ' ';
+// Case, accents, punctuation and plurals do not count (see fold.ts).
+export const compact = (s: string) => foldWords(s).join('');
+export const spaced = (s: string) => ' ' + foldWords(s).join(' ') + ' ';
 
 /** Does `term` occur in the text? Long terms match inside words (ignoring
  * separators, so "NTproBNP" matches "nt-probnp"); short ones (≤ 4 letters, e.g.

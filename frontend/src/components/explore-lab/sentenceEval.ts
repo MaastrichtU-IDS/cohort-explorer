@@ -16,9 +16,9 @@ import {Cohort} from '@/types';
 import {Icd10Tree, cohortIcd10Entries, cohortMatchesIcd10} from '@/components/Icd10FilterTree';
 import {
   COUNTRIES, Criterion, CriterionKind, DESIGN_LABEL, DesignKey, Evaluation, KIND_LABEL, ParseResult,
-  compact, describe, designOf, evaluate, matchingVars, participants, termIn, yearOf,
+  compact, describe, designOf, evaluate, matchingVars, participants, spaced, termIn, yearOf,
 } from './criteria';
-import {DomainKey, PhraseHit, conceptName, isConcept, phraseHits, termHits} from './phrases';
+import {DomainKey, PhraseHit, phraseHits, termHits, valueText} from './phrases';
 import {AiResult, extraTerms, overlap, serverHits} from './aiExpand';
 import {HierMap, hierarchyHits} from './hierarchy';
 
@@ -46,12 +46,12 @@ export const YEAR_OPTIONS = ['1990', '2000', '2005', '2010', '2015', '2018', '20
 let lineSeq = 0;
 export const newLine = (type: LineType): Line => ({id: `l${++lineSeq}`, type, values: [], mode: 'any'});
 export const fmt = (n: number) => n.toLocaleString('en-GB');
-export const valueLabel = (v: string) => (isConcept(v) ? conceptName(v) : v);
+export const valueLabel = valueText;
 
 export const countriesOf = (c: Cohort): string[] => {
   const loc = String(c.population_location || '');
   if (!loc.trim()) return [];
-  const sp = ' ' + loc.toLowerCase().replace(/[^a-z0-9]+/g, ' ') + ' ', cp = compact(loc);
+  const sp = spaced(loc), cp = compact(loc);
   return COUNTRIES.filter(([, , terms]) => terms.some(t => termIn(sp, cp, t))).map(([label]) => label);
 };
 
@@ -186,7 +186,7 @@ export function evalLine(c: Cohort, line: Line, ctx: Ctx, aiTerms: string[]): Li
     const d = domain || null;
     const extra: PhraseHit[] = [];
     aiTerms.forEach(t => { addVars(extra, termHits(c, t, d)); addVars(extra, hierarchyHits(hier, c, [t], d, true)); });
-    addVars(extra, serverHits(ai, c, [...aiTerms, ...line.values.filter(v => !isConcept(v))], d));
+    addVars(extra, serverHits(ai, c, [...aiTerms, ...line.values.map(valueLabel)], d));
     const fresh = extra.filter(x => !vars.some(v => v.name === x.name));
     vars = [...vars, ...fresh];
     if (status === 'missed' && fresh.length) status = 'ai';

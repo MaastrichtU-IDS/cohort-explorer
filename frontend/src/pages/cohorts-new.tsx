@@ -34,7 +34,8 @@ import {useCohorts} from '@/components/CohortsContext';
 import {Cohort, Variable} from '@/types';
 import {buildIcd10Tree, cohortIcd10Entries, cohortMatchesIcd10, Icd10Node, Icd10Tree} from '@/components/Icd10FilterTree';
 import {COUNTRIES, DESIGN_LABEL, DesignKey, EXAMPLE_QUERIES, ParseResult, designOf, parseQuery, participants, yearOf} from '@/components/explore-lab/criteria';
-import {DomainKey, Exclusions, NO_EXCLUSIONS, Phrase, PhraseHit, fetchExclusions, phraseVocabulary} from '@/components/explore-lab/phrases';
+import {DomainKey, Exclusions, NO_EXCLUSIONS, Phrase, PhraseHit, SOURCE_TEXT, fetchExclusions, phraseVocabulary, rootKey} from '@/components/explore-lab/phrases';
+import {findSpan, foldKey} from '@/components/explore-lab/fold';
 import {AiResult, extraTerms, mergeAi, overlap, runAi} from '@/components/explore-lab/aiExpand';
 import {HierMap, fetchHierarchy} from '@/components/explore-lab/hierarchy';
 import {
@@ -183,7 +184,10 @@ export default function CohortsV5() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hierTerms.join('|'), hierAvailable]);
 
-  const ctx: Ctx = useMemo(() => ({tree, ai, hier}), [tree, ai, hier]);
+  // exclusions: re-evaluate once the admins' word-cloud settings have loaded
+  // (their merges apply to every match, see phrases.ts).
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const ctx: Ctx = useMemo(() => ({tree, ai, hier}), [tree, ai, hier, exclusions]);
   // Pass 1: every AI term the user kept.
   const actives1: Active[] = useMemo(() => buildActives(mode, lines, tree, ctx, parsed, removed, rejected, lineAi1),
     [mode, lines, tree, ctx, parsed, removed, rejected, lineAi1]);
@@ -776,21 +780,27 @@ function KeywordInput({selected, onToggle}: {selected: string[]; onToggle: (v: s
 
 const wordsOf = (s: string) => s.toLowerCase().split(/[^a-z0-9äöüß\-]+/).filter(w => w.length >= 3);
 
-/** Word cloud of the domain's phrases and concept names, sized by how many
- * studies have each. Two colours: what is in the selection (solid when
- * selected, tinted when it shares a word with a selected item), and the rest. */
+/** Word cloud of the domain's phrases, value names and concept names, sized by
+ * how many studies have each. Every way a term is written is one item (see
+ * phrases.ts); standardized concept names look like buttons. Two colours: what
+ * is in the selection (solid when selected, tinted when it shares a word with a
+ * selected item), and the rest. The filter ignores case, punctuation and plurals. */
 function Cloud({domain, cohorts, exclusions, pool, selected, onToggle}: {domain: DomainKey; cohorts: Record<string, Cohort>; exclusions: string[]; pool: Set<string> | null; selected: string[]; onToggle: (v: string) => void}) {
   const vocab = useMemo(() => phraseVocabulary(cohorts, domain, exclusions).filter(p => p.status === 'shown'), [cohorts, domain, exclusions]);
   const [q, setQ] = useState('');
   const [kind, setKind] = useState<'all' | '1' | '2' | '3' | 'concept'>('all');
   const shown = useMemo(() => {
-    const d = q.trim().toLowerCase();
-    const f = vocab.filter(p => (kind === 'all' || (kind === 'concept' ? p.kind === 'concept' : p.kind !== 'concept' && String(p.words) === kind)) && (!d || p.text.toLowerCase().includes(d)));
+    const d = q.trim().toLowerCase(), fq = foldKey(d);
+    const f = vocab.filter(p => (kind === 'all' || (kind === 'concept' ? p.kind === 'concept' : p.kind !== 'concept' && String(p.words) === kind))
+      && (!d || (fq && p.key.includes(fq)) || p.variants.some(v => v.text.toLowerCase().includes(d))));
     return f.slice(0, d ? 300 : 160).sort((a, b) => a.text.localeCompare(b.text));
   }, [vocab, q, kind]);
+  // A selected value: the text of the item when it was picked; one item per key.
+  const selByKey = useMemo(() => new Map(selected.map(s => [rootKey(domain, foldKey(valueLabel(s))), s])), [selected, domain]);
   const selWords = useMemo(() => new Set(selected.flatMap(s => wordsOf(valueLabel(s)))), [selected]);
   const max = Math.max(2, ...vocab.map(p => p.cohorts));
   const scale = (p: Phrase) => Math.log(p.cohorts) / Math.log(max);
+  const studies = (n: number) => `${n} stud${n === 1 ? 'y' : 'ies'}`;
   return (
     <>
       <div className="flex flex-wrap items-center gap-2 px-4 pt-4 pb-2">
@@ -808,18 +818,26 @@ function Cloud({domain, cohorts, exclusions, pool, selected, onToggle}: {domain:
       )}
       <div className="px-4 pb-4 overflow-y-auto flex flex-wrap gap-x-3 gap-y-1.5 items-baseline leading-tight">
         {shown.map(p => {
-          const on = selected.includes(p.key);
+          const sel = selByKey.get(p.key);
+          const on = sel !== undefined;
           const related = !on && wordsOf(p.text).some(w => selWords.has(w));
-          const cls = on ? 'bg-primary text-primary-content' : related ? 'bg-primary/15 text-primary' : 'text-base-content hover:bg-base-200';
-          const origin = p.kind === 'concept' ? 'Standardized concept' : p.words > 1 && !p.forms.includes('raw') ? 'Phrase of the labels with stop words removed' : 'Phrase of the labels';
+          const concept = p.kind === 'concept';
+          const cls = on ? 'bg-primary text-primary-content border-primary'
+            : related ? 'bg-primary/15 text-primary border-primary/40'
+            : concept ? 'bg-base-200/70 text-base-content border-base-content/25 hover:bg-base-300' : 'text-base-content border-transparent hover:bg-base-200';
+          const others = p.variants.filter(v => v.text !== p.text);
+          const title = [
+            `${concept ? 'Standardized concept' : 'Phrase'}: ${p.vars} variable${p.vars === 1 ? '' : 's'} in ${studies(p.cohorts)}`,
+            `From the ${p.sources.map(x => SOURCE_TEXT[x]).join(', ')}`,
+            others.length ? `Also written: ${others.slice(0, 8).map(v => `${v.text} (${studies(v.cohorts)})`).join(', ')}${others.length > 8 ? ` and ${others.length - 8} more` : ''}` : '',
+          ].filter(Boolean).join('\n');
           const inPool = pool ? p.cohortIds.filter(id => pool.has(id)).length : undefined;
           return (
-            <button key={p.key} type="button" onClick={() => onToggle(p.key)} aria-pressed={on}
-                    title={`${origin}: ${p.vars} variable${p.vars === 1 ? '' : 's'} in ${p.cohorts} stud${p.cohorts === 1 ? 'y' : 'ies'}`}
-                    className={`rounded px-1 transition-colors ${cls}`}
-                    style={{fontSize: `${0.8 + 0.7 * scale(p)}rem`, fontWeight: p.cohorts > 1 ? 500 : 400, opacity: on || related ? 1 : 0.6 + 0.4 * scale(p)}}>
-              <span className={p.kind === 'concept' ? 'italic' : ''}>{p.text}</span>
-              <span className="ml-1 text-[0.62rem] font-normal opacity-70 whitespace-nowrap">{p.vars} var{p.vars === 1 ? '' : 's'} in {p.cohorts} stud{p.cohorts === 1 ? 'y' : 'ies'}</span>
+            <button key={p.key} type="button" onClick={() => onToggle(on ? sel : p.text)} aria-pressed={on} title={title}
+                    className={`border transition-colors ${concept ? 'rounded-md px-1.5 py-0.5 shadow-sm' : 'rounded px-1'} ${cls}`}
+                    style={{fontSize: `${0.8 + 0.7 * scale(p)}rem`, fontWeight: p.cohorts > 1 ? 500 : 400, opacity: on || related || concept ? 1 : 0.6 + 0.4 * scale(p)}}>
+              <span>{p.text}</span>
+              <span className="ml-1 text-[0.62rem] font-normal opacity-70 whitespace-nowrap">{p.vars} var{p.vars === 1 ? '' : 's'} in {studies(p.cohorts)}</span>
               <PoolBadge n={inPool} />
             </button>
           );
@@ -1032,8 +1050,8 @@ function Matches({active, e, c, stats, hasStats, onVar}: {active: Active; e: Lin
 
 const Hl = ({text, term}: {text: string; term: string}) => {
   const mark = (i: number, len: number) => <>{text.slice(0, i)}<mark className="bg-yellow-200 dark:bg-yellow-700 rounded px-0.5">{text.slice(i, i + len)}</mark>{text.slice(i + len)}</>;
-  const i = term ? text.toLowerCase().indexOf(term.toLowerCase()) : -1;
-  if (i >= 0) return mark(i, term.length);
+  const span = term ? findSpan(text, term) : null;
+  if (span) return mark(span[0], span[1] - span[0]);
   const w = wordsOf(term)[0];
   const j = w ? text.toLowerCase().indexOf(w) : -1;
   return j >= 0 ? mark(j, w.length) : <>{text}</>;

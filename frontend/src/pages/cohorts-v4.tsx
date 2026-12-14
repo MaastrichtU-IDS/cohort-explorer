@@ -18,7 +18,7 @@ import {Cohort} from '@/types';
 import {buildIcd10Tree, cohortMatchesIcd10} from '@/components/Icd10FilterTree';
 import {
   COUNTRIES, Criterion, DESIGN_LABEL, DesignKey, Evaluation, VisitReq, conceptCatalog, designOf, evaluate, participants,
-  varIndex, visitOf, yearOf, VISIT_SHORT, compact, termIn,
+  varIndex, visitOf, yearOf, VISIT_SHORT, compact, spaced, termIn,
 } from '@/components/explore-lab/criteria';
 import {LabSwitcher, Segmented, StatusGlyph, defaultCriterion, fontHref} from '@/components/explore-lab/LabUI';
 
@@ -32,7 +32,7 @@ const DESIGN_COLOR: Record<DesignKey | 'none', string> = {rct: 'var(--ink-red)',
 const countriesOf = (c: Cohort): string[] => {
   const loc = String(c.population_location || '');
   if (!loc.trim()) return [];
-  const sp = ' ' + loc.toLowerCase().replace(/[^a-z0-9]+/g, ' ') + ' ', cp = compact(loc);
+  const sp = spaced(loc), cp = compact(loc);
   return COUNTRIES.filter(([, , terms]) => terms.some(t => termIn(sp, cp, t))).map(([label]) => label);
 };
 
