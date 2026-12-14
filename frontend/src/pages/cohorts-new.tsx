@@ -45,6 +45,7 @@ import {
 } from '@/components/explore-lab/sentenceEval';
 import VariableGraphModal from '@/components/VariableGraphModal';
 import VariablesList from '@/components/VariablesList';
+import LoginPrompt from '@/components/LoginPrompt';
 import {loadEdaSummaryStats, variableKind} from '@/utils/variableStats';
 import {parseAgeRange} from '@/utils/parseAgeRange';
 
@@ -73,13 +74,15 @@ function buildActives(mode: 'criteria' | 'text', lines: Line[], tree: Icd10Tree,
 }
 
 export default function CohortsV5() {
-  const {cohortsData, isLoading, dataCleanRoom, setDataCleanRoom} = useCohorts();
+  const {cohortsData, isLoading, userEmail, dataCleanRoom, setDataCleanRoom} = useCohorts();
+  // null: not signed in (the cohorts could not be loaded). The criteria stay; the results ask to log in.
+  const signedOut = userEmail === null;
   const cohorts: Record<string, Cohort> = useMemo(() => cohortsData || {}, [cohortsData]);
   const all = useMemo(() => Object.values(cohorts), [cohorts]);
   const tree = useMemo(() => buildIcd10Tree(all), [all]);
 
   const [mode, setMode] = useState<'criteria' | 'text'>('criteria');
-  const [lines, setLines] = useState<Line[]>(() => [newLine('icd'), newLine('drug'), newLine('records')]);
+  const [lines, setLines] = useState<Line[]>(() => [newLine('icd'), newLine('records')]);
   const [freeText, setFreeText] = useState('');
   const [removed, setRemoved] = useState<Set<string>>(new Set());
   const [rejected, setRejected] = useState<Set<string>>(new Set());
@@ -377,7 +380,7 @@ export default function CohortsV5() {
                           onReject={reject} />
               )}
 
-              <AiExpansion busy={aiState.busy} error={aiState.error} hasCriteria={activesBase.length > 0} hasAnswer={!!baseAi}
+              <AiExpansion busy={aiState.busy} error={aiState.error} hasCriteria={!signedOut && activesBase.length > 0} hasAnswer={!!baseAi}
                            expansion={expansion} tried={tried} applied={applied} onApply={() => change(() => setAiApplied(true))} onUndo={() => change(() => setAiApplied(false))} />
               {hierAvailable === false && <p className="mt-1 opacity-50 text-xs">Concept-hierarchy matching is unavailable on this server.</p>}
             </div>
@@ -399,6 +402,7 @@ export default function CohortsV5() {
       )}
 
       {/* Results */}
+      {signedOut ? <LoginPrompt /> : (
       <section className="max-w-[110rem] mx-auto px-6 pb-32">
         <div className="mb-2 text-sm" aria-live="polite">
           {isLoading && !all.length ? (
@@ -432,8 +436,9 @@ export default function CohortsV5() {
           </>
         )}
       </section>
+      )}
 
-      {shortlist.length > 0 && (
+      {shortlist.length > 0 && !signedOut && (
         <ShortlistTray ids={shortlist} onRemove={togglePin} onClear={() => setShortlist([])} onCompare={() => setComparing(true)} onDcr={createDcr} />
       )}
       {noDictNotice && (
