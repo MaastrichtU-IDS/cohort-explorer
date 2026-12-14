@@ -153,9 +153,11 @@ export default function CohortsV5() {
 
   // Criteria mode: each AI concept widens the criterion it overlaps most, with
   // neither the criterion's own words nor generic terms (numbers, "age"…).
-  const lineAiAll = useMemo(() => {
+  // owner: the value of the criterion each term widens (it is shown after it, as "or …").
+  const {lineAiAll, aiOwner} = useMemo(() => {
     const out: Record<string, string[]> = {};
-    if (!ai || mode !== 'criteria') return out;
+    const owner: Record<string, Record<string, string>> = {};
+    if (!ai || mode !== 'criteria') return {lineAiAll: out, aiOwner: owner};
     ai.concepts.forEach(con => {
       let best: Line | null = null, score = 0;
       lines.forEach(l => {
@@ -165,10 +167,15 @@ export default function CohortsV5() {
       });
       if (best) {
         const b = best as Line;
-        out[b.id] = Array.from(new Set([...(out[b.id] || []), ...extraTerms(con, b.values.map(valueLabel)).filter(t => !isGenericTerm(t))]));
+        const fresh = extraTerms(con, b.values.map(valueLabel)).filter(t => !isGenericTerm(t));
+        out[b.id] = Array.from(new Set([...(out[b.id] || []), ...fresh]));
+        let value = b.values[0], vs = -1;
+        b.values.forEach(v => { const x = overlap(con, [valueLabel(v)]); if (x > vs) { vs = x; value = v; } });
+        owner[b.id] = owner[b.id] || {};
+        fresh.forEach(t => { if (!(t in owner[b.id])) owner[b.id][t] = value; });
       }
     });
-    return out;
+    return {lineAiAll: out, aiOwner: owner};
   }, [ai, lines, mode]);
   const lineAi1 = useMemo(() => lineAiWithout(lineAiAll, rejected), [lineAiAll, rejected]);
 
@@ -231,8 +238,15 @@ export default function CohortsV5() {
     const full = (rs: Result[]) => rs.filter(r => r.band === 'full').length;
     const moreFull = full(resultsExp) - full(resultsBase);
     const moreMet = Array.from(after.entries()).filter(([id, n]) => n > (before.get(id) ?? 0)).length;
-    const terms = activesExp.filter(a => (a.aiTerms || []).length).map(a => ({text: a.text, terms: a.aiTerms || []}));
-    return {moreFull, moreMet, useful: !!baseAi && activesBase.length > 0 && (moreFull > 0 || moreMet > 0), terms};
+    // Per criterion, each related term with the cohorts that meet it only through that term.
+    const terms = activesExp.filter(a => (a.aiTerms || []).length).map(a => ({
+      text: a.text,
+      terms: a.aiTerms || [],
+      adds: Object.fromEntries((a.aiTerms || []).map(t => [t, resultsExp.filter(r => r.evals[a.id].status === 'ai' && r.evals[a.id].vars.some(v => v.ai && v.phrase === t)).length])),
+    }));
+    // Cohorts that meet a criterion only through iCARE-AI's catalogue search (no related term).
+    const bySearch = activesExp.reduce((n, a) => n + resultsExp.filter(r => r.evals[a.id].status === 'ai' && !r.evals[a.id].vars.some(v => v.ai && (a.aiTerms || []).includes(v.phrase))).length, 0);
+    return {moreFull, moreMet, useful: !!baseAi && activesBase.length > 0 && (moreFull > 0 || moreMet > 0), terms, bySearch};
   }, [resultsBase, resultsExp, activesExp, activesBase, baseAi]);
   // The terms iCARE-AI proposed, per criterion, before those that change nothing were left out.
   const tried = useMemo(() => actives1.filter(a => (a.aiTerms || []).length).map(a => `${a.text}: ${(a.aiTerms || []).join(', ')}`), [actives1]);
@@ -313,6 +327,8 @@ export default function CohortsV5() {
   };
 
   const byBand = (b: Result['band']) => results.filter(r => r.band === b);
+  // The cohorts that miss one criterion, by the criterion they miss.
+  const missOne = actives.map(a => [a, results.filter(r => r.band === 'near' && r.missing[0] === a.id).length] as const).filter(([, n]) => n > 0);
   // Each kind of criterion once: a line takes several values, joined by "or" or "and".
   const unusedTypes = (Object.keys(LINE) as LineType[]).filter(t => !lines.some(l => l.type === t));
   const overlayResult = overlay ? results.find(r => r.c.cohort_id === overlay) : null;
@@ -345,7 +361,7 @@ export default function CohortsV5() {
                         </div>
                         <SentenceLine line={l} first={i === 0} cohorts={cohorts} tree={tree} exclusions={exclusions} onChange={setLine}
                                       count={critCounts[l.id]} nCohorts={all.length} hasOthers={actives.some(a => a.id !== l.id)}
-                                      aiTerms={applied ? lineAi[l.id] || [] : []} rejectedCount={applied ? userRejected(l.id) : 0}
+                                      aiTerms={applied ? lineAi[l.id] || [] : []} aiOwner={aiOwner[l.id] || {}} rejectedCount={applied ? userRejected(l.id) : 0}
                                       onReject={t => reject(l.id, t)} onRestore={() => restoreTerms(l.id)} pool={() => poolWithout(l.id)} />
                       </div>
                     ))}
@@ -413,10 +429,13 @@ export default function CohortsV5() {
           ) : actives.length === 0 ? (
             <span><b>{all.length}</b> cohorts. {mode === 'criteria' ? 'Fill in a criterion above to narrow them down.' : 'Describe what you need above to narrow them down.'}</span>
           ) : (
-            <span><b>{fullCount}</b> {fullCount === 1 ? 'cohort meets' : 'cohorts meet'} every criterion, <b>{byBand('near').length}</b> miss one, <b>{byBand('some').length}</b> meet some.</span>
+            <span>
+              <b>{fullCount}</b> {fullCount === 1 ? 'cohort meets' : 'cohorts meet'} every criterion, <b>{byBand('near').length}</b> miss one
+              {missOne.length > 0 && <>{' '}({missOne.map(([a, n], i) => <React.Fragment key={a.id}>{i > 0 && ', '}<b>{n}</b> miss <span title={`${a.short}: ${a.text}`}>“{a.text}”</span></React.Fragment>)})</>}
+              , <b>{byBand('some').length}</b> meet some.
+            </span>
           )}
         </div>
-        {actives.length > 0 && <Legend />}
 
         {actives.length === 0 ? (
           <div className="lab5-grid mt-4">{results.map(r => <CohortCard key={r.c.cohort_id} {...cardProps(r)} />)}</div>
@@ -490,6 +509,12 @@ export default function CohortsV5() {
         .lab5-blank:hover { opacity: 1; }
         .lab5-conj { font-weight: 400; opacity: .75; border-bottom: 1px dotted currentColor; line-height: 1.2; }
         .lab5-conj:hover { opacity: 1; color: oklch(var(--p)); }
+        .lab5-or { font-weight: 300; opacity: .6; }
+        .lab5-aiterm { position: relative; font-weight: 500; color: #7c3aed; border-bottom: 2px dotted currentColor; padding: 0 .1em; cursor: help; }
+        html[data-theme='dark'] .lab5-aiterm { color: #c4b5fd; }
+        .lab5-aix { position: absolute; top: -.55em; right: -.7em; width: 1.1rem; height: 1.1rem; border-radius: 999px; display: grid; place-items: center;
+          background: oklch(var(--b1)); color: oklch(var(--bc)); box-shadow: 0 1px 3px rgba(0,0,0,.2); opacity: 0; transition: opacity .15s; cursor: pointer; }
+        .lab5-aiterm:hover .lab5-aix, .lab5-aix:focus-visible { opacity: 1; }
         .lab5-stack { display: grid; grid-template-columns: auto 1fr; column-gap: .4em; align-items: baseline; }
         .lab5 button:focus-visible, .lab5-card:focus-visible { outline: 2px solid oklch(var(--p)); outline-offset: 3px; }
         .lab5-gutter { width: 52px; flex-shrink: 0; display: flex; justify-content: center; }
@@ -517,7 +542,7 @@ export default function CohortsV5() {
 
 // ---------------------------------------------------------- shared bits
 
-interface Expansion { moreFull: number; moreMet: number; useful: boolean; terms: {text: string; terms: string[]}[]; }
+interface Expansion { moreFull: number; moreMet: number; useful: boolean; terms: {text: string; terms: string[]; adds: Record<string, number>}[]; bySearch: number; }
 
 /** iCARE-AI's query expansion, tried in the background: a button when it would
  * find more cohorts (with what it adds), a quiet line when it would not (the
@@ -529,6 +554,12 @@ function AiExpansion({busy, error, hasCriteria, hasAnswer, expansion, tried, app
   const {moreFull, moreMet, terms} = expansion;
   const gain = moreFull > 0 ? `${moreFull} more cohort${moreFull === 1 ? '' : 's'} meet${moreFull === 1 ? 's' : ''} every criterion`
     : `${moreMet} cohort${moreMet === 1 ? '' : 's'} meet${moreMet === 1 ? 's' : ''} more of your criteria`;
+  // The hover: how the expansion works, term by term.
+  const how = [
+    'iCARE-AI would widen your criteria with these related terms (synonyms, narrower and related concepts), matched against variable labels, concepts and the concepts above them:',
+    ...terms.map(t => `• ${t.text}: ${t.terms.map(x => `${x} (${t.adds[x] ? `adds ${t.adds[x]} cohort${t.adds[x] === 1 ? '' : 's'}` : 'finds more variables'})`).join(', ')}`),
+    ...(expansion.bySearch ? [`• Its search of the variable catalogue (incl. variables sharing a standard code): ${expansion.bySearch} more criterion match${expansion.bySearch === 1 ? '' : 'es'}`] : []),
+  ].join('\n');
   const details = terms.length
     ? terms.map(t => <span key={t.text} className="mr-3"><span className="opacity-70">{t.text}</span> + {t.terms.join(', ')}</span>)
     : <span>variables iCARE-AI&apos;s catalogue search finds for your criteria</span>;
@@ -536,10 +567,10 @@ function AiExpansion({busy, error, hasCriteria, hasAnswer, expansion, tried, app
     return (
       <div className="mt-4 text-sm" aria-live="polite">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="text-violet-700 dark:text-violet-300 font-medium">✦ Criteria expanded by iCARE-AI: {gain}.</span>
+          <span className="text-violet-700 dark:text-violet-300 font-medium cursor-help" title={how.replace('would widen', 'widens')}>✦ Criteria expanded by iCARE-AI: {gain}.</span>
           <button type="button" className="btn btn-xs btn-ghost border-base-300" onClick={onUndo}>Undo</button>
         </div>
-        <div className="text-xs opacity-70 mt-0.5">What only the expansion finds is marked ✦. Added: {details}</div>
+        <div className="text-xs opacity-70 mt-0.5">Its terms are shown in your criteria (✦, hover them for what each adds; × removes one). What only the expansion finds is marked ✦.</div>
       </div>
     );
   }
@@ -549,7 +580,7 @@ function AiExpansion({busy, error, hasCriteria, hasAnswer, expansion, tried, app
   if (expansion.useful) {
     return (
       <div className="mt-4" aria-live="polite">
-        <button type="button" className="btn btn-sm gap-2 border-violet-300 bg-violet-50 text-violet-800 hover:bg-violet-100 hover:border-violet-400 dark:bg-violet-950 dark:text-violet-200 dark:border-violet-700" onClick={onApply}>
+        <button type="button" title={how} className="btn btn-sm gap-2 border-violet-300 bg-violet-50 text-violet-800 hover:bg-violet-100 hover:border-violet-400 dark:bg-violet-950 dark:text-violet-200 dark:border-violet-700" onClick={onApply}>
           ✦ Use AI to expand the criteria ({gain})
         </button>
         <div className="text-xs opacity-60 mt-1 max-w-2xl">It would add {details}</div>
@@ -593,15 +624,6 @@ function CountLine({count, nCohorts, hasOthers}: {count?: CritCount; nCohorts: n
         ? <> · <span className="text-amber-700 dark:text-amber-400 opacity-100 font-medium" title="Cohorts that meet every other criterion but not this one">removing it would add {count.gain} full match{count.gain === 1 ? '' : 'es'}</span></>
         : <> · removing it would not add full matches</>)}
     </span>
-  );
-}
-
-function Legend() {
-  return (
-    <div className="flex flex-wrap gap-x-5 gap-y-1 text-xs opacity-70 mb-2">
-      {(['met', 'ai', 'partial', 'missed'] as Status[]).map(s => <span key={s} className="inline-flex items-center gap-1.5"><span className={`w-5 h-1.5 rounded-full ${STATUS_CLS[s]}`} />{STATUS_WORD[s]}</span>)}
-      <span>In the lists: ◆ its standard concept · ↳ a broader concept · ✦ found by iCARE-AI · <span className="underline decoration-dotted">no concept</span> = not mapped · <BarChart2 size={11} className="inline" /> statistics · <Info size={11} className="inline" /> no statistics</span>
-    </div>
   );
 }
 
@@ -719,9 +741,9 @@ function FreeText({text, setText, parsed, actives, counts, nCohorts, onRemove, o
 
 // ------------------------------------------------------ criteria mode
 
-function SentenceLine({line, first, cohorts, tree, exclusions, onChange, count, nCohorts, hasOthers, aiTerms, rejectedCount, onReject, onRestore, pool}: {
+function SentenceLine({line, first, cohorts, tree, exclusions, onChange, count, nCohorts, hasOthers, aiTerms, aiOwner, rejectedCount, onReject, onRestore, pool}: {
   line: Line; first: boolean; cohorts: Record<string, Cohort>; tree: Icd10Tree; exclusions: Exclusions; onChange: (l: Line) => void;
-  count?: CritCount; nCohorts: number; hasOthers: boolean; aiTerms: string[]; rejectedCount: number;
+  count?: CritCount; nCohorts: number; hasOthers: boolean; aiTerms: string[]; aiOwner: Record<string, string>; rejectedCount: number;
   onReject: (t: string) => void; onRestore: () => void; pool: () => Set<string> | null;
 }) {
   const [open, setOpen] = useState(false);
@@ -744,6 +766,22 @@ function SentenceLine({line, first, cohorts, tree, exclusions, onChange, count, 
     </button>
   );
   const stacked = line.mode === 'all' && line.values.length > 1;
+  // iCARE-AI's terms (once its expansion is applied), each after the value it
+  // widens, as "or ✦term": with "and", they stay on that value's line.
+  const ownerOf = (t: string) => (line.values.includes(aiOwner[t]) ? aiOwner[t] : line.values[line.values.length - 1]);
+  const aiAfter = (v: string) => aiTerms.filter(t => ownerOf(t) === v).map(t => {
+    const n = count?.aiAdds?.[t] ?? 0;
+    return (
+      <React.Fragment key={`ai-${t}`}>
+        <span className="lab5-or">or</span>
+        <span className="lab5-aiterm" title={`Added by iCARE-AI as an alternative to “${label(v)}”: ${n} cohort${n === 1 ? ' meets' : 's meet'} this criterion only through “${t}”. What only it finds is marked ✦.`}>
+          <span aria-hidden className="text-[.55em] align-middle mr-0.5">✦</span>{t}
+          <button type="button" className="lab5-aix" aria-label={`Stop looking for ${t}`} title={`Stop looking for “${t}”`} onClick={() => onReject(t)}><X size={12} /></button>
+        </span>
+      </React.Fragment>
+    );
+  });
+  const cell = (v: string | undefined, i: number) => (v === undefined ? blank(v, i) : <span key={`c${i}`} className="lab5-line">{blank(v, i)}{aiAfter(v)}</span>);
   return (
     <div className="flex flex-col">
       <div className="relative">
@@ -751,18 +789,18 @@ function SentenceLine({line, first, cohorts, tree, exclusions, onChange, count, 
           // "and": each further value on its own line, under the first one.
           <div className="lab5-stack">
             <span className="lab5-line">{prefix}</span>
-            {blank(line.values[0], 0)}
+            {cell(line.values[0], 0)}
             {line.values.slice(1).map((v, i) => (
               <React.Fragment key={v}>
                 <span className="justify-self-end">{conj}</span>
-                {blank(v, i + 1)}
+                {cell(v, i + 1)}
               </React.Fragment>
             ))}
           </div>
         ) : (
           <div className="lab5-line">
             {prefix}
-            {line.values.length ? line.values.map((v, i) => <React.Fragment key={v}>{i > 0 && conj}{blank(v, i)}</React.Fragment>) : blank(undefined, 0)}
+            {line.values.length ? line.values.map((v, i) => <React.Fragment key={v}>{i > 0 && conj}{blank(v, i)}{aiAfter(v)}</React.Fragment>) : blank(undefined, 0)}
             {line.type === 'size' && <span>participants</span>}
           </div>
         )}
@@ -775,7 +813,7 @@ function SentenceLine({line, first, cohorts, tree, exclusions, onChange, count, 
       {line.values.length > 0 && (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 -mt-0.5 mb-1">
           <CountLine count={count} nCohorts={nCohorts} hasOthers={hasOthers} />
-          <AiTerms terms={aiTerms} adds={count?.aiAdds} onReject={onReject} rejectedCount={rejectedCount} onRestore={onRestore} />
+          {rejectedCount > 0 && <button type="button" className="text-xs link link-hover opacity-60" onClick={onRestore}>restore {rejectedCount} removed iCARE-AI term{rejectedCount === 1 ? '' : 's'}</button>}
         </div>
       )}
     </div>
