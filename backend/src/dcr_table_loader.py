@@ -525,8 +525,10 @@ def parse_dates(tokens):
 
     A date needs a year and at least a month: a bare year ("1956") or a time of
     day ("08:30") is not a date. For d/m/y versus m/d/y the whole column is
-    looked at: a first part above 12 means day first, a second part above 12
-    month first. A column with no such value is ambiguous and is read day first.
+    looked at. Day first is the default (the cohorts are European): a column is
+    read month first only when some value has a second part above 12 and none
+    a first part above 12. A column with both ('mixed') reads each such value
+    the only way it can be read and the rest day first.
     Returns (dates, info) where info has 'order' ('day-first', 'month-first',
     'mixed' or None), 'ambiguous' and 'n_unparsed'.
     """

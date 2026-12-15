@@ -597,16 +597,19 @@ for index, row in dictionary.iterrows():
         if _declared == 'datetime' and type_info.get('looks_like_years'):
             mismatched_types[variable_name]["note"] = (
                 "every value is a whole number between 1800 and 2100: a year, profiled as a number")
+    # Dates are read day first (dd/mm/yyyy), as all cohorts come from European
+    # institutions; only a departure from that is reported.
     if t == 'date':
         _dinfo = type_info.get('dates') or {}
-        if _dinfo.get('ambiguous'):
+        if _dinfo.get('order') == 'month-first':
             mismatched_types[variable_name + "-date-order"] = (
-                "No date in %s has a day above 12, so day-first and month-first cannot be told apart; "
-                "the dates were read day first (dd/mm/yyyy)." % variable_name)
+                "%s was read month first (mm/dd/yyyy): some of its dates have a second part above 12 "
+                "and none has a first part above 12." % variable_name)
         elif _dinfo.get('order') == 'mixed':
             mismatched_types[variable_name + "-date-order"] = (
-                "%s mixes day-first and month-first dates; dates that fit both were read the way most "
-                "dates in the column are written." % variable_name)
+                "%s mixes day-first and month-first dates (some have a first part above 12, others a "
+                "second part above 12); each such date was read the way it can only be read, and the "
+                "rest day first." % variable_name)
 
     completeness, _valid_values = classify_series(data[variable_name], missing_codes, t)
 
