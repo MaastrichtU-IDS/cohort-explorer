@@ -11,8 +11,9 @@ Athena web search, which is not a stable reference):
 - S11, wrong vocabulary or domain. One table of accepted vocabularies per
   field: a unit from UCUM; a variable by its DOMAIN (measurement LOINC or
   SNOMED, condition SNOMED, drug RxNorm, RxNorm Extension or ATC, procedure
-  SNOMED or CPT4, observation SNOMED or LOINC); a category SNOMED, LOINC or
-  OMOP; an additional context SNOMED, LOINC or OMOP; a visit SNOMED, LOINC,
+  SNOMED or CPT4, observation SNOMED or LOINC); a category SNOMED, LOINC,
+  OMOP or any vocabulary a variable may take (RxNorm, RxNorm Extension, ATC,
+  CPT4); an additional context SNOMED, LOINC or OMOP; a visit SNOMED, LOINC,
   OMOP or CDISC until the framework declares one. And the concept's domain: a
   unit concept in the Unit domain, no category in it, a variable concept in
   the domain of the OMOP table its row's DOMAIN names.
@@ -58,12 +59,6 @@ _LIST_FIELDS = {"additional_context", "categorical"}
 # S11: accepted vocabularies per field, by the prefix written in the dictionary
 # (upper-cased, with its spelling variants folded).
 _VOCAB_ALIASES = {"SNOMEDCT": "SNOMED", "SNOMED-CT": "SNOMED", "RXNORM_EXTENSION": "RXNORMEXTENSION"}
-_FIELD_VOCABS = {
-    "unit": {"UCUM"},
-    "categorical": {"SNOMED", "LOINC", "OMOP"},
-    "additional_context": {"SNOMED", "LOINC", "OMOP"},
-    "visit": {"SNOMED", "LOINC", "OMOP", "CDISC"},
-}
 # A variable concept's vocabulary depends on the OMOP table its DOMAIN names.
 _VARIABLE_VOCABS = {
     "measurement": {"LOINC", "SNOMED"},
@@ -73,6 +68,15 @@ _VARIABLE_VOCABS = {
     "drug_era": {"RXNORM", "RXNORMEXTENSION", "ATC"},
     "procedure_occurrence": {"SNOMED", "CPT4"},
     "observation": {"SNOMED", "LOINC"},
+}
+_FIELD_VOCABS = {
+    "unit": {"UCUM"},
+    # A category takes SNOMED, LOINC or OMOP, and also every vocabulary a
+    # variable concept may come from (a category of drugs coded in RxNorm or
+    # ATC, of procedures in CPT4).
+    "categorical": {"SNOMED", "LOINC", "OMOP"}.union(*_VARIABLE_VOCABS.values()),
+    "additional_context": {"SNOMED", "LOINC", "OMOP"},
+    "visit": {"SNOMED", "LOINC", "OMOP", "CDISC"},
 }
 _VOCAB_NAMES = {"SNOMED": "SNOMED", "LOINC": "LOINC", "OMOP": "OMOP", "UCUM": "UCUM", "CDISC": "CDISC",
                 "RXNORM": "RxNorm", "RXNORMEXTENSION": "RxNorm Extension", "ATC": "ATC", "CPT4": "CPT4"}
