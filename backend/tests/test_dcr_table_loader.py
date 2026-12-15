@@ -210,3 +210,61 @@ def test_spss_with_older_pyreadstat(loader, sav_path, monkeypatch):
     # duration of 24 hours or more wraps around before the loader sees it.
     assert got["t_time"].tolist() == ["08:30:00", "02:00:05", ""]
     assert got.drop(columns="t_time").to_dict("list") == expected.drop(columns="t_time").to_dict("list")
+
+
+# ---------------------------------------------------------------------------
+# Tokens, missing codes and capping (shared by every clean-room script)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("value, expected", [
+    ("1", "1"), ("1.0", "1"), ("1.00", "1"), (" 1 ", "1"), (2.0, "2"), ("72.50", "72.5"),
+    ("1e3", "1000"), ("-0.0", "0"), ("abc", "abc"), ("", ""), (None, ""),
+])
+def test_canonical_token(loader, value, expected):
+    assert loader["canonical_token"](value) == expected
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("999", ["999"]),
+    ("999|-1", ["999", "-1"]),
+    ("-9; -99", ["-9", "-99"]),
+    ("-1,-2", ["-1", "-2"]),
+    ("999=unknown|888=not asked", ["999", "888"]),
+    ("9999 000", ["9999.000", "9999000", "9999"]),
+    ("9999,000", ["9999.000", "9999000", "9999"]),
+    ("NA", []), ("none", []), ("", []), (None, []),
+])
+def test_parse_missing_codes(loader, raw, expected):
+    assert loader["parse_missing_codes"](raw) == expected
+
+
+def test_dictionary_missing_codes(loader):
+    d = pd.DataFrame({"VARIABLENAME": ["Weight", "sex"], "MISSING": ["999", ""]})
+    assert loader["dictionary_missing_codes"](d) == {"weight": ["999"]}
+
+
+def test_missing_codes_match_whatever_the_spelling(loader):
+    mask = loader["missing_code_mask"](["999", "999.0", "999.00", "99", "", "Unknown"], ["999", "unknown"])
+    assert mask.tolist() == [True, True, True, False, False, True]
+    assert loader["present_tokens"](["1.00", "", None, "999.0", "x"], ["999"]).tolist() == ["1.00", "x"]
+
+
+def test_cap_outliers_keeps_text_and_missing_codes(loader):
+    values = pd.Series(["10", "12", "", "999", "11", "13", "200", "9.5"])
+    capped, stats = loader["cap_outliers"](values, codes=["999"])
+    # 999 is a missing code: neither used for the limits nor capped; only 200 is capped,
+    # written with the column's one decimal, rounded inwards.
+    assert capped.tolist() == ["10", "12", "", "999", "11", "13", "196.8", "9.5"]
+    assert stats["total_capped"] == 1 and stats["upper_limit"] >= 196.8
+
+
+def test_cap_outliers_on_a_fragment(loader):
+    full = pd.Series([str(v) for v in [1, 2, 3, 4, 5, 6, 7, 8, 9, 100]])
+    capped, stats = loader["cap_outliers"](full, full.iloc[7:])
+    assert capped.tolist() == ["8", "9", str(int(stats["upper_limit"]))]
+
+
+def test_is_numeric_column(loader):
+    assert loader["is_numeric_column"](["1", "2.5", "", "999"], ["999"])
+    assert not loader["is_numeric_column"](["1", "n/a"])
+    assert not loader["is_numeric_column"](["", ""])

@@ -26,6 +26,11 @@ Public functions:
     parse_integers(tokens)        -> Int64 Series (<NA> where not an integer)
     parse_dates(tokens)           -> (datetime Series, info dict)
     infer_column_type(tokens)     -> (type, info dict)
+    canonical_token(value)        -> "1" for "1", "1.0" and "1.00"
+    parse_missing_codes(cell)     -> the codes one MISSING cell declares
+    dictionary_missing_codes(df)  -> {variable (lower case): codes}
+    missing_code_mask(values, codes), present_tokens(values, codes),
+    is_numeric_column(values, codes), cap_outliers(full, part, codes, z)
 """
 
 import datetime as _tl_dt
@@ -639,3 +644,157 @@ def infer_column_type(tokens):
     if date_rate >= 0.5:
         return "date", info
     return "text", info
+
+
+# ---------------------------------------------------------------------------
+# Tokens, missing codes and outlier capping
+# ---------------------------------------------------------------------------
+
+def canonical_token(value):
+    """One spelling per value, for comparing codes: "1", "1.0", "1.00" and " 1 " give "1".
+
+    Numbers are compared as numbers ("72.50" gives "72.5", "1e3" gives "1000",
+    exactly, without a detour through floats); text is only stripped.
+    """
+    if value is None:
+        return ""
+    try:
+        if pd.isna(value):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    s = str(value).strip()
+    if s == "" or not _tl_re.match(_TL_NUMBER_RE, s):
+        return s
+    try:
+        d = _tl_decimal.Decimal(s)
+    except _tl_decimal.InvalidOperation:
+        return s
+    if d == d.to_integral_value():
+        return str(int(d))
+    return format(d.normalize(), "f")
+
+
+_TL_GROUPED_CODE = _tl_re.compile(r"^([+-]?[0-9]+)[ ,]([0-9]{3})$")
+# A MISSING cell holding one of these declares no code.
+_TL_NO_CODE = ("", "nan", "na", "n/a", "none", "null", "-")
+
+
+def parse_missing_codes(raw):
+    """The missing codes declared in one dictionary MISSING cell.
+
+    Codes are separated by "|" or ";" (or "," where the comma is not part of a
+    number); "999=unknown" declares 999. A number written with a space or comma
+    before three digits ("9999 000") is ambiguous, so every reading is kept:
+    9999.000, 9999000 and 9999 (never the 000 alone, which would make every
+    genuine zero a missing value). "NA", "none" and the like declare no code.
+    """
+    if raw is None:
+        return []
+    try:
+        if pd.isna(raw):
+            return []
+    except (TypeError, ValueError):
+        pass
+    s = str(raw).strip()
+    if s.lower() in _TL_NO_CODE:
+        return []
+    out = []
+
+    def add(code):
+        code = code.strip()
+        if code.lower() not in _TL_NO_CODE and code not in out:
+            out.append(code)
+
+    for piece_with_label in _tl_re.split(r"[|;]", s):
+        part = piece_with_label.split("=", 1)[0].strip()
+        m = _TL_GROUPED_CODE.match(part)
+        if m:
+            head, tail = m.group(1), m.group(2)
+            for v in (head + "." + tail, head + tail, head):
+                add(v)
+        else:
+            for piece in part.split(","):
+                add(piece)
+    return out
+
+
+def dictionary_missing_codes(dictionary):
+    """{variable name, lower-cased: [codes]} from a dictionary's MISSING column ({} without one)."""
+    cols = {str(c).strip().upper(): c for c in dictionary.columns}
+    name_col = next((cols[k] for k in ("VARIABLENAME", "VARIABLE NAME", "VAR NAME", "VARNAME", "VAR_NAME")
+                     if k in cols), None)
+    miss_col = cols.get("MISSING")
+    codes = {}
+    if name_col is None or miss_col is None:
+        return codes
+    for name, raw in zip(dictionary[name_col], dictionary[miss_col]):
+        parsed = parse_missing_codes(raw)
+        if parsed:
+            codes[str(name).strip().lower()] = parsed
+    return codes
+
+
+def missing_code_mask(values, codes):
+    """True where a value is one of the missing codes, compared as canonical tokens (case-insensitive)."""
+    txt = pd.Series(values)
+    keys = {canonical_token(c).lower() for c in (codes or [])} - {""}
+    if not keys:
+        return pd.Series(False, index=txt.index)
+    hits = {u: canonical_token(u).lower() in keys for u in pd.unique(txt.dropna())}
+    return txt.map(lambda v: bool(hits.get(v, False)) if v is not None and v is not pd.NA else False).astype(bool)
+
+
+def present_tokens(values, codes=()):
+    """The stripped text of the cells that hold a value: neither blank (or NaN) nor a declared missing code."""
+    txt = pd.Series(values).astype("string").str.strip()
+    keep = txt.notna() & (txt != "")
+    keep &= ~missing_code_mask(txt.where(keep, None).astype(object), codes)
+    return txt[keep].astype(object)
+
+
+def is_numeric_column(values, codes=()):
+    """True when the column holds at least one value and every value (missing codes aside) is a number."""
+    toks = present_tokens(values, codes)
+    return len(toks) > 0 and bool(parse_numbers(toks).notna().all())
+
+
+def _tl_decimals(token):
+    t = str(token).strip()
+    return len(t.split(".", 1)[1]) if "." in t and "e" not in t.lower() else 0
+
+
+def cap_outliers(full, part=None, codes=(), z=2.0):
+    """Cap values beyond mean +/- z SD, working on the text (the airlock rule).
+
+    The mean and SD come from `full`: its numbers, blanks and declared missing
+    codes left out. In `part` (by default `full` itself) a number beyond a limit
+    is replaced by the limit, written with as many decimals as the column's
+    values have and rounded inwards so that it stays within the limits. Every
+    other cell, missing codes included, keeps its text. Returns (capped part,
+    stats); stats is None when the column has no spread to cap by.
+    """
+    part = full if part is None else part
+    toks = present_tokens(full, codes)
+    vals = parse_numbers(toks).dropna()
+    if len(vals) < 2:
+        return part.copy(), None
+    mean, std = float(vals.mean()), float(vals.std())
+    if not std > 0:
+        return part.copy(), None
+    lower, upper = mean - z * std, mean + z * std
+    pvals = parse_numbers(present_tokens(part, codes)).dropna()
+    low_idx, high_idx = pvals.index[pvals < lower], pvals.index[pvals > upper]
+    out = part.copy()
+    if len(low_idx) or len(high_idx):
+        decimals = max(_tl_decimals(t) for t in toks[vals.index])
+        scale = 10 ** decimals
+        out = out.astype(object)
+        out[low_idx] = f"{_tl_math.ceil(lower * scale) / scale:.{decimals}f}"
+        out[high_idx] = f"{_tl_math.floor(upper * scale) / scale:.{decimals}f}"
+    return out, {
+        "mean": mean, "median": float(vals.median()), "std": std,
+        "lower_limit": lower, "upper_limit": upper,
+        "capped_below": len(low_idx), "capped_above": len(high_idx),
+        "total_capped": len(low_idx) + len(high_idx),
+    }

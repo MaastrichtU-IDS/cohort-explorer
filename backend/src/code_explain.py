@@ -64,10 +64,12 @@ row per variable: name, label, type, units, categories, ...), a shuffled sample 
 `<cohort>_shuffled_sample`, and cross-study mappings are `<cohorts>_mapping` or \
 `CrossStudyMappings`. A data node is usually one file (CSV, SPSS .sav, or a zip of them).
 - PYTHON COMPUTE NODES run a script (pandas, numpy, matplotlib are available, plus the helper \
-`decentriq_util.read_tabular_data`). Many scripts start with a small `load_data` helper that \
-copes with CSV, SPSS or zipped input; the EDA scripts share `load_table`, which reads every \
-value as the text the file holds (SPSS values as SPSS displays them, codes rather than value \
-labels) and leaves turning text into numbers or dates to explicit steps.
+`decentriq_util.read_tabular_data`). The scripts the explorer generates share one reader, \
+`load_table` (the block marked "shared data reader"), which copes with CSV, SPSS or zipped \
+input and reads every value as the text the file holds (SPSS values as SPSS displays them, \
+codes rather than value labels); turning text into numbers or dates is left to explicit steps \
+(`parse_numbers`, `parse_dates`, `infer_column_type`), and declared missing codes are handled \
+by `parse_missing_codes`, `present_tokens` and `cap_outliers`.
 - AIRLOCK (PREVIEW) NODES contain no code. An airlock makes the output of ONE other node \
 viewable by the analysts, up to a size quota (typically 10 MB). It is the deliberately \
 controlled exit for row-level data, and its purpose is to give analysts another way to test \

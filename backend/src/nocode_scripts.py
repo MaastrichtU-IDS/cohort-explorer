@@ -38,7 +38,11 @@ from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
 from typing import Any
+
+# The shared reader of cohort data files (CSV, SPSS, zip), pasted into the script.
+_TABLE_LOADER = Path(__file__).with_name("dcr_table_loader.py").read_text(encoding="utf-8")
 
 ANALYSIS_KINDS = {
     "stratified": {
@@ -99,11 +103,10 @@ _LEGACY_KINDS = {"distribution", "pooled"}
 
 
 def _parse_missing_codes(raw: Any) -> list[str]:
-    raw = str(raw or "").strip()
-    if not raw or raw.lower() in ("nan", "na", "none"):
-        return []
-    parts = [p.strip() for p in re.split(r"[|,;]", raw) if p.strip()]
-    return [p.split("=")[0].strip() for p in parts]   # "999=unknown" -> "999"
+    # The same rules as the scripts inside the enclave (dcr_table_loader.parse_missing_codes).
+    from src.dcr_table_loader import parse_missing_codes  # noqa: PLC0415 (pandas only when baking)
+
+    return parse_missing_codes(raw)
 
 
 def bake_variable_metadata(spec: dict[str, Any], cohorts_by_id: dict[str, Any]) -> dict[str, Any]:
@@ -222,6 +225,10 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 __SCIPY_IMPORT__
+# ---- shared data reader (the same in every clean-room script) -----------------
+__TABLE_LOADER__
+# -------------------------------------------------------------------------------
+
 SPEC = json.loads(r"""__SPEC_JSON__""")
 
 OUT = "/output"
@@ -253,61 +260,25 @@ def log(msg):
 
 
 # ---- loading -----------------------------------------------------------------
-
-def load_table(path):
-    """Read a cohort data node. RawDataNodeDefinition mounts the uploaded file
-    as-is at /input/<node>. Tries CSV (several encodings, separator detected),
-    then SPSS if the file is one, and fails with the real reasons."""
-    if not os.path.exists(path):
-        raise FileNotFoundError(
-            "%s does not exist inside the enclave: the data of this cohort has not been "
-            "provisioned by its data owner yet (or the node is empty)." % path)
-    if os.path.isdir(path):
-        files = sorted(os.listdir(path))
-        log("%s is a directory with %d file(s); using the first" % (path, len(files)))
-        if not files:
-            raise FileNotFoundError("%s is an empty directory" % path)
-        path = os.path.join(path, files[0])
-    with open(path, "rb") as fh:
-        head = fh.read(4)
-    if head.startswith(b"$FL2") or head.startswith(b"$FL3"):
-        return pd.read_spss(path, convert_categoricals=False)
-    errors = []
-    # utf-8-sig reads plain UTF-8 too and drops a byte-order mark; latin-1
-    # decodes any byte sequence, so it is the last resort.
-    for enc in ("utf-8-sig", "latin-1"):
-        try:
-            with open(path, "r", encoding=enc) as fh:
-                header = fh.readline()
-            # separator = the candidate that occurs most in the header line
-            counts = dict((sep, header.count(sep)) for sep in (",", ";", "\t", "|"))
-            sep = max(counts, key=counts.get) if any(counts.values()) else ","
-            df = pd.read_csv(path, sep=sep, encoding=enc, low_memory=False)
-            log("%s: read as CSV (%s, separator %r), %d rows x %d columns" % (os.path.basename(path), enc, sep, df.shape[0], df.shape[1]))
-            return df
-        except Exception as e:
-            errors.append("%s: %s" % (enc, str(e)[:160]))
-    raise ValueError("Could not read %s as CSV. Attempts: %s" % (path, " | ".join(errors)))
-
+# Data and dictionaries are read with load_table (the shared reader above): every
+# value arrives as the text the file holds, nothing is turned into floats.
 
 def load_missing_codes(dict_path):
-    """{variable_name -> set(missing codes)} from the dictionary's MISSING column."""
-    codes = {}
+    """{variable name, lower case -> [missing codes]} from the dictionary's MISSING column."""
     try:
-        d = pd.read_csv(dict_path, dtype=str).fillna("")
-        cols = {c.strip().upper(): c for c in d.columns}
-        name_col = cols.get("VARIABLENAME") or cols.get("VARIABLE NAME")
-        miss_col = cols.get("MISSING")
-        if name_col and miss_col:
-            for _, row in d.iterrows():
-                raw = str(row[miss_col]).strip()
-                if raw and raw.lower() not in ("nan", "na", "none", ""):
-                    parts = [p.strip() for p in re.split(r"[|,;]", raw) if p.strip()]
-                    parts = [p.split("=")[0].strip() for p in parts]   # "999=unknown" -> "999"
-                    codes[str(row[name_col]).strip()] = set(parts)
+        d, _info = load_table(dict_path)
+        return dictionary_missing_codes(d)
     except Exception as e:
         log("dictionary not parsed for missing codes: %s" % e)
-    return codes
+        return {}
+
+
+def load_data(path):
+    df, info = load_table(path)
+    for note in info["notes"]:
+        log("%s: %s" % (os.path.basename(path), note))
+    log("%s: read as %s, %d rows x %d columns" % (os.path.basename(path), info["format"], df.shape[0], df.shape[1]))
+    return df
 
 
 def find_column(df, name):
@@ -318,8 +289,10 @@ def find_column(df, name):
 
 
 def prepare_column(df, hv, cohort, missing):
-    """One harmonized variable's column for one cohort: declared missing codes
-    -> NaN, numeric coercion and unit factor, or value map for categoricals."""
+    """One harmonized variable's column for one cohort: blanks and declared
+    missing codes -> NaN, numbers parsed and the unit factor applied, or the
+    value map for categoricals. Codes are matched as canonical tokens, so "1",
+    "1.0" and "1.00" (an SPSS F8.2 code) are the same code."""
     member = (hv.get("members") or {}).get(cohort)
     if not member or not member.get("var_name"):
         return pd.Series(np.nan, index=df.index)
@@ -330,40 +303,37 @@ def prepare_column(df, hv, cohort, missing):
     s = df[col]
     # Declared missing-value codes: baked into the spec at DCR creation; the
     # dictionary lookup only serves specs that still carry a dictionary node.
-    mc = set(member.get("missing_codes") or []) or missing.get(member["var_name"], set())
+    mc = list(member.get("missing_codes") or []) or missing.get(str(member["var_name"]).strip().lower(), [])
+    is_missing = (s.astype(str).str.strip() == "") | s.isna()
     if mc:
-        # Compare as text, with and without a trailing ".0": a numeric column
-        # with blanks is read as float, so the code 999 arrives as "999.0".
-        mc = set(str(c).strip() for c in mc) | set(re.sub(r"\.0$", "", str(c).strip()) for c in mc)
-        key = s.astype(str).str.strip()
-        s = s.mask(key.isin(mc) | key.str.replace(r"\.0$", "", regex=True).isin(mc))
+        is_missing |= missing_code_mask(s, mc)
     if hv.get("type") == "numeric":
-        s = pd.to_numeric(s, errors="coerce")
+        out = parse_numbers(s.where(~is_missing, ""))
+        unreadable = int((~is_missing & out.isna()).sum())
+        if unreadable:
+            log("%s: %d value(s) of %s are not numbers -> missing" % (cohort, unreadable, member["var_name"]))
         conv = (hv.get("unit_conversion") or {}).get(cohort)
         if conv and conv.get("factor") not in (None, "", 1, 1.0):
-            s = s * float(conv["factor"])
+            out = out * float(conv["factor"])
             log("%s: %s scaled by %s (%s -> %s)" % (cohort, member["var_name"], conv["factor"], conv.get("from"), conv.get("to")))
-        return s
+        return out
     vmap = dict((hv.get("value_map") or {}).get(cohort) or {})
-    # "__MISSING__" carries the policy for empty cells, NaN and the dictionary's
-    # declared missing codes (masked above): "" (default) = those patients are
-    # excluded; a name (the wizard uses "<missing>") = they are kept as that one
-    # category, the same in every cohort.
+    # "__MISSING__" carries the policy for empty cells and the dictionary's
+    # declared missing codes: "" (default) = those patients are excluded; a
+    # name (the wizard uses "<missing>") = they are kept as that one category,
+    # the same in every cohort.
     missing_target = vmap.pop("__MISSING__", "") or ""
-    is_missing = s.isna() | (s.astype(str).str.strip() == "")
+    key = s.map(canonical_token)
     if vmap:
-        norm = {str(k).strip().lower(): v for k, v in vmap.items()}
-        key = s.astype(str).str.strip().str.lower()
-        key2 = key.str.replace(r"\.0$", "", regex=True)     # "1.0" should match "1"
-        mapped = key.map(norm)
-        mapped = mapped.where(mapped.notna(), key2.map(norm))
+        norm = {canonical_token(k).lower(): v for k, v in vmap.items()}
+        mapped = key.str.lower().map(norm)
         mapped = mapped.replace("", np.nan)        # "" in the value map = treated as missing
         unmapped = int((~is_missing & mapped.isna()).sum())
         if unmapped:
             log("%s: %d value(s) of %s not in the value map -> missing" % (cohort, unmapped, member["var_name"]))
         mapped = mapped.where(~is_missing, np.nan)
     else:
-        mapped = s.where(~is_missing, np.nan).astype(object)
+        mapped = key.where(~is_missing, np.nan).astype(object)
     if missing_target:
         mapped = mapped.where(~is_missing, missing_target)
         log("%s: %d empty/missing value(s) of %s kept as '%s'" % (cohort, int(is_missing.sum()), member["var_name"], missing_target))
@@ -374,7 +344,7 @@ def prepare_column(df, hv, cohort, missing):
 LOAD_SINGLE = r'''
 # ---- data (single cohort) ----------------------------------------------------
 COHORT = COHORTS[0]
-_raw = load_table("/input/" + NODES[COHORT]["data"])
+_raw = load_data("/input/" + NODES[COHORT]["data"])
 _missing = load_missing_codes("/input/" + NODES[COHORT]["dictionary"]) if NODES[COHORT].get("dictionary") else {}
 data = pd.DataFrame(index=_raw.index)
 data["cohort"] = COHORT
@@ -388,7 +358,7 @@ LOAD_MULTI = r'''
 # ---- data (harmonized across cohorts) ----------------------------------------
 frames = []
 for _c in COHORTS:
-    _raw = load_table("/input/" + NODES[_c]["data"])
+    _raw = load_data("/input/" + NODES[_c]["data"])
     _missing = load_missing_codes("/input/" + NODES[_c]["dictionary"]) if NODES[_c].get("dictionary") else {}
     _out = pd.DataFrame(index=_raw.index)
     _out["cohort"] = _c
@@ -1275,6 +1245,7 @@ def nocode_analysis_script(spec: dict[str, Any]) -> str:
     spec_json = json.dumps(spec, ensure_ascii=False).replace('"""', '\\"\\"\\"')
     parts = [
         HEADER
+        .replace("__TABLE_LOADER__", _TABLE_LOADER)
         .replace("__DESCRIPTION__", describe_spec(spec).replace("\n", " "))
         .replace("__SCIPY_IMPORT__", "from scipy import stats\n" if kind in _USES_SCIPY else "")
         .replace("__SPEC_JSON__", spec_json),

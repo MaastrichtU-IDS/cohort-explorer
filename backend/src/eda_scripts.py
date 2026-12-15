@@ -61,48 +61,9 @@ def _canon_value_token(v):
     except Exception:
         return s
 
-def _missing_code_variants(p):
-    # Some dictionaries write numeric missing codes with a space (or comma) where
-    # a decimal or thousands separator belongs, e.g. "9999 000" for 9999.000 or
-    # 9999000. The literal token "9999 000" never matches a numeric cell, so we
-    # register every plausible reading:
-    #   - the combined decimal form  (9999.000)
-    #   - the combined integer form  (9999000)
-    #   - the head as a standalone code (9999)
-    # The tail is deliberately NOT registered as a standalone code: a tail such
-    # as "000" normalises to 0 and would silently classify every genuine zero
-    # in the data as coded-missing.
-    m = _re.match(r'^([+-]?[0-9]+)[ ,]([0-9]{3})$', p)
-    if not m:
-        return [p]
-    head, tail = m.group(1), m.group(2)
-    out = []
-    for v in (head + '.' + tail, head + tail, head):
-        if v not in out:
-            out.append(v)
-    return out
-
-def _parse_missing_codes(raw_value):
-    # The dictionary MISSING column may declare several codes separated by "|".
-    if raw_value is None:
-        return []
-    try:
-        if pd.isna(raw_value):
-            return []
-    except Exception:
-        pass
-    s = str(raw_value).strip()
-    if s == '' or s.lower() == 'nan':
-        return []
-    out = []
-    for part in s.split('|'):
-        p = part.strip()
-        if p == '':
-            continue
-        for code in _missing_code_variants(p):
-            if code not in out:
-                out.append(code)
-    return out
+# Missing codes are parsed by the shared reader (parse_missing_codes), so every
+# clean-room script reads a MISSING cell the same way.
+_parse_missing_codes = parse_missing_codes
 
 def candidate_tokens(raw, missing_codes):
     # Tokens that are neither blank nor a declared missing code, i.e. the values
@@ -3089,42 +3050,21 @@ else:
     print("Could not identify var name/type columns in the metadata dictionary; outlier capping skipped")
 print("Identified {} numeric variables for outlier capping".format(len(numeric_vars)))
 
-def _decimals_of(token):
-    t = str(token).strip()
-    return len(t.split('.', 1)[1]) if '.' in t and 'e' not in t.lower() else 0
-
-# Capping works on the text: blanks and declared missing codes (999, -1) are
-# left alone and kept out of the mean and SD, values inside the limits keep
-# their exact text, and a capped value is written with the column's number of
-# decimals, rounded inwards so that it stays within the limits.
+# Capping works on the text (cap_outliers, shared with the airlock fragments):
+# blanks and declared missing codes (999, -1) are left alone and kept out of the
+# mean and SD, values inside the limits keep their exact text, and a capped
+# value is written with the column's number of decimals, rounded inwards.
 n_values_capped = 0
 n_vars_capped = 0
 for var in numeric_vars:
     try:
-        raw = df_anonymized[var]
-        toks = candidate_tokens(raw, missing_codes_by_var.get(var, []))
-        vals = parse_numbers(toks).dropna()
-        if len(vals) < 2:
-            continue
-        std_val = vals.std()
-        if pd.isna(std_val) or std_val == 0:
-            continue
-        mean_val = vals.mean()
-        lower_limit = mean_val - Z_THRESHOLD * std_val
-        upper_limit = mean_val + Z_THRESHOLD * std_val
-        low_idx = vals.index[vals < lower_limit]
-        high_idx = vals.index[vals > upper_limit]
-        n_capped = int(len(low_idx) + len(high_idx))
-        if n_capped > 0:
-            decimals = max(_decimals_of(t) for t in toks[vals.index])
-            scale = 10 ** decimals
-            capped = raw.copy()
-            capped[low_idx] = '%.*f' % (decimals, np.ceil(lower_limit * scale) / scale)
-            capped[high_idx] = '%.*f' % (decimals, np.floor(upper_limit * scale) / scale)
-            df_anonymized[var] = capped
+        df_anonymized[var], _stats = cap_outliers(df_anonymized[var], codes=missing_codes_by_var.get(var, []),
+                                                  z=Z_THRESHOLD)
+        if _stats and _stats['total_capped'] > 0:
             n_vars_capped += 1
-            n_values_capped += n_capped
-            print("  {}: {} values capped to [{:.4f}, {:.4f}]".format(var, n_capped, lower_limit, upper_limit))
+            n_values_capped += _stats['total_capped']
+            print("  {}: {} values capped to [{:.4f}, {:.4f}]".format(
+                var, _stats['total_capped'], _stats['lower_limit'], _stats['upper_limit']))
     except Exception as e:
         print("Outlier capping skipped for {}: {}".format(var, e))
 print("Outlier capping (z-score +/-{} SD): {} values capped across {} variables".format(Z_THRESHOLD, n_values_capped, n_vars_capped))

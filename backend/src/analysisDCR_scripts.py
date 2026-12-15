@@ -1,5 +1,20 @@
 """Analysis DCR embedded scripts: data fragmentation, visualization, exploration, and the merged-data chain."""
 
+from pathlib import Path as _Path
+
+# The shared reader of cohort data files (CSV, SPSS, zip; see dcr_table_loader.py),
+# pasted into every script below that reads data. The scripts are f-strings, so
+# the reader goes in after formatting, in place of this marker line.
+_TABLE_LOADER = _Path(__file__).with_name("dcr_table_loader.py").read_text(encoding="utf-8")
+_LOADER_MARK = "# @@TABLE_LOADER@@"
+
+
+def _with_loader(script: str) -> str:
+    block = ("# ---- shared data reader (the same in every clean-room script) ---------------\n"
+             + _TABLE_LOADER
+             + "\n# ------------------------------------------------------------------------------")
+    return script.replace(_LOADER_MARK, block)
+
 
 def generate_mapping_files_section(mapping_files: list[dict] = None, include_mapping_upload_slot: bool = False) -> str:
     """Generate the commented section with mapping file paths and pandas instructions.
@@ -66,7 +81,7 @@ def data_fragment_script(cohort_id: str, id_variable_name: str, airlock_percenta
     Returns:
         The Python script as a string
     """
-    return f"""import pandas as pd
+    return _with_loader(f"""import pandas as pd
 import numpy as np
 import decentriq_util
 import os
@@ -77,56 +92,26 @@ import tempfile
 output_dir = "/output"
 log_file = os.path.join(output_dir, "fragmentation_log.txt")
 
-# Helper function to load data from CSV, SPSS, or zipped files (for RawDataNodeDefinition)
-def load_data(file_path):
-    # Try CSV first
-    try:
-        return pd.read_csv(file_path)
-    except Exception as csv_error:
-        # Try SPSS
-        try:
-            return pd.read_spss(file_path)
-        except Exception as spss_error:
-            # Try as zip file
-            try:
-                with tempfile.TemporaryDirectory() as tmpdir:
-                    with zipfile.ZipFile(file_path, 'r') as zip_ref:
-                        zip_ref.extractall(tmpdir)
-                    
-                    # Find all CSV and SPSS files in the extracted directory
-                    data_files = []
-                    for root, dirs, files in os.walk(tmpdir):
-                        for file in files:
-                            if file.endswith(('.csv', '.sav', '.CSV', '.SAV')):
-                                data_files.append(os.path.join(root, file))
-                    
-                    if not data_files:
-                        raise ValueError("No CSV or SPSS files found in the zip archive")
-                    
-                    # Read the first data file found
-                    data_file = data_files[0]
-                    if data_file.lower().endswith('.csv'):
-                        return pd.read_csv(data_file)
-                    else:
-                        return pd.read_spss(data_file)
-            except Exception as zip_error:
-                raise ValueError("Could not read file as CSV, SPSS, or ZIP. CSV error: {{}}, SPSS error: {{}}, ZIP error: {{}}".format(csv_error, spss_error, zip_error))
-
-# Helper function to load metadata dictionary (CSV only)
-def load_metadata(file_path):
-    return pd.read_csv(file_path)
+# @@TABLE_LOADER@@
 
 # Read the cohort data (RawDataNodeDefinition - use file path)
-df = load_data("/input/{cohort_id}")
+# Every value is kept as the text the file holds (SPSS: as SPSS displays it), so
+# the fragment carries the cohort's values exactly: integers stay integers.
+df, _load_info = load_table("/input/{cohort_id}")
 
 with open(log_file, "a") as log:
-    log.write("Loaded cohort data with {{}} rows and {{}} columns\\n".format(len(df), len(df.columns)))
+    log.write("Loaded cohort data ({{}}) with {{}} rows and {{}} columns\\n".format(_load_info["format"], len(df), len(df.columns)))
+    for _note in _load_info["notes"]:
+        log.write("  {{}}\\n".format(_note))
 
-# Read the metadata dictionary (CSV only)
+# Read the metadata dictionary
+missing_codes_by_var = {{}}
 try:
-    metadata_df = load_metadata("/input/{cohort_id}_metadata_dictionary")
+    metadata_df, _ = load_table("/input/{cohort_id}_metadata_dictionary")
+    missing_codes_by_var = dictionary_missing_codes(metadata_df)
     with open(log_file, "a") as log:
-        log.write("Loaded metadata dictionary with {{}} variables\\n".format(len(metadata_df)))
+        log.write("Loaded metadata dictionary with {{}} variables ({{}} with declared missing codes)\\n".format(
+            len(metadata_df), len(missing_codes_by_var)))
 except Exception as e:
     metadata_df = None
     with open(log_file, "a") as log:
@@ -203,10 +188,10 @@ if metadata_df is not None:
     categorical_col = None
     
     for col in metadata_df.columns:
-        col_lower = col.lower()
-        if col_lower == 'var_name' or col_lower == 'varname':
+        col_lower = col.lower().strip()
+        if col_lower in ('variablename', 'variable name', 'var_name', 'varname', 'var name'):
             varname_col = col
-        elif col_lower == 'var_type' or col_lower == 'vartype':
+        elif col_lower in ('var_type', 'vartype', 'var type'):
             vartype_col = col
         elif col_lower == 'categorical':
             categorical_col = col
@@ -239,43 +224,15 @@ outlier_stats = []
 
 for var in numeric_vars:
     try:
-        # Convert to numeric, coercing errors to NaN
-        full_values = pd.to_numeric(df_full[var], errors='coerce')
-        fragment_values = pd.to_numeric(df_fragment[var], errors='coerce')
-        
-        # Calculate statistics on full dataset (excluding NaN)
-        mean_val = full_values.mean()
-        median_val = full_values.median()
-        std_val = full_values.std()
-        
-        if pd.isna(std_val) or std_val == 0:
-            # Skip if no variation
+        # Statistics on the full dataset, capping on the fragment; blanks and
+        # declared missing codes are left out of both and keep their text.
+        df_fragment[var], stats = cap_outliers(df_full[var], df_fragment[var],
+                                               codes=missing_codes_by_var.get(var.lower().strip(), []),
+                                               z=Z_THRESHOLD)
+        if stats is None:
             continue
-        
-        # Calculate z-score cutoffs
-        lower_limit = mean_val - (Z_THRESHOLD * std_val)
-        upper_limit = mean_val + (Z_THRESHOLD * std_val)
-        
-        # Count outliers in fragment before capping
-        outliers_below = (fragment_values < lower_limit).sum()
-        outliers_above = (fragment_values > upper_limit).sum()
-        total_capped = outliers_below + outliers_above
-        
-        # Cap outliers in the fragment
-        df_fragment[var] = fragment_values.clip(lower=lower_limit, upper=upper_limit)
-        
-        # Log statistics
-        outlier_stats.append({{
-            'variable': var,
-            'mean': mean_val,
-            'median': median_val,
-            'std': std_val,
-            'lower_limit': lower_limit,
-            'upper_limit': upper_limit,
-            'capped_below': outliers_below,
-            'capped_above': outliers_above,
-            'total_capped': total_capped
-        }})
+        stats['variable'] = var
+        outlier_stats.append(stats)
     except Exception as e:
         with open(log_file, "a") as log:
             log.write("Error processing variable {{}}: {{}}\\n".format(var, e))
@@ -305,7 +262,7 @@ df_fragment.to_csv(output_file, index=False)
 with open(log_file, "a") as log:
     log.write("\\nData fragment saved: {{}}\\n".format(output_file))
     log.write("Fragment size: {{}} rows out of {{}} total rows ({{:.1f}}%)\\n".format(len(df_fragment), len(df_full), len(df_fragment)/len(df_full)*100))
-"""
+""")
 
 
 # ---------------------------------------------------------------------------
@@ -316,9 +273,10 @@ with open(log_file, "a") as log:
 #
 # They expect, in the generated script: df, selected_columns (list of column
 # names), log_file, output_dir, DATA_SOURCE_NAME, CHART_WIDTH_CM, HISTOGRAM_BINS,
-# MAX_CATEGORIES, categorical_vars (set), get_var_label(col), get_var_domain(col),
-# and COHORT_NAME (the suffix of every PNG file name); pandas as pd, numpy as
-# np, matplotlib.pyplot as plt imported.
+# MAX_CATEGORIES, categorical_vars (set), missing_codes_by_var ({lower-case
+# name: codes}), get_var_label(col), get_var_domain(col), and COHORT_NAME (the
+# suffix of every PNG file name); pandas as pd, numpy as np, matplotlib.pyplot
+# as plt imported, and the shared reader's functions (present_tokens, ...).
 # ---------------------------------------------------------------------------
 
 # Drops the patient-identifier columns from selected_columns (never charted).
@@ -370,20 +328,31 @@ def _is_skewed(vals):
     return med > 0 and float(vals.max()) / med > 10 and float(vals.skew()) > 2
 
 for col in selected_columns:
-    col_data = df[col].dropna()
-    
+    # The values as the file holds them, without blanks and without the
+    # dictionary's declared missing codes (999, -1): those are not values.
+    _codes = missing_codes_by_var.get(str(col).strip().lower(), [])
+    col_data = present_tokens(df[col], _codes)
+    _n_blank = int((df[col].astype(str).str.strip() == '').sum() + df[col].isna().sum())
+    _numbers = parse_numbers(col_data)
+    # Numeric when every value is a number, or (many distinct values) when most
+    # are and the rest are stray annotations; the type comes from the values.
+    _kind, _ = infer_column_type(col_data)
+    is_number_column = len(col_data) > 0 and (bool(_numbers.notna().all()) or _kind in ('int', 'float'))
+    _canon = col_data.map(canonical_token)
+
     with open(log_file, "a") as log:
         log.write("Column: {}\\n".format(col))
-        log.write("  Non-null values: {}\\n".format(len(col_data)))
-        log.write("  Data type: {}\\n".format(df[col].dtype))
-    
+        log.write("  Values: {} (blank: {}, declared missing codes: {})\\n".format(
+            len(col_data), _n_blank, len(df) - len(col_data) - _n_blank))
+        log.write("  Detected type: {}\\n".format('numeric' if is_number_column else _kind))
+
     # Convert cm to inches for matplotlib (1 inch = 2.54 cm)
     chart_width_inches = CHART_WIDTH_CM / 2.54
-    
+
     # Check if numeric or categorical
-    # Treat as categorical if: (1) metadata says it's categorical, (2) it's binary (0/1), or (3) pandas says it's not numeric
-    unique_vals = col_data.unique()
-    is_binary = len(unique_vals) <= 2 and set(unique_vals).issubset({0, 1, 0.0, 1.0})
+    # Treat as categorical if: (1) metadata says it's categorical, (2) it's binary (0/1), or (3) its values are not numbers
+    unique_vals = set(_canon.unique())
+    is_binary = len(unique_vals) <= 2 and unique_vals.issubset({'0', '1'})
     is_categorical_in_metadata = col.lower().strip() in {v.lower().strip() for v in categorical_vars}
     
     # Get the variable label and domain from metadata dictionary
@@ -406,8 +375,8 @@ for col in selected_columns:
         lines.append('Data source: {}'.format(DATA_SOURCE_NAME))
         return '\\n'.join(lines)
 
-    if pd.api.types.is_numeric_dtype(col_data) and not is_binary and not is_categorical_in_metadata:
-        vals = pd.to_numeric(col_data, errors='coerce').dropna()
+    if is_number_column and not is_binary and not is_categorical_in_metadata:
+        vals = _numbers.dropna()
         if len(vals) == 0:
             with open(log_file, "a") as log:
                 log.write("  No numeric values, skipped\\n\\n")
@@ -460,12 +429,12 @@ for col in selected_columns:
                 mean_val, median_val, vals.std(), " (log scale: right-skewed)" if skew else ""))
     else:
         # Categorical / binary: counts and shares side by side
-        value_counts = col_data.astype(str).value_counts()
+        # Codes counted as canonical tokens: "2", "2.0" and "2.00" are one category
+        value_counts = _canon.value_counts()
         shown = value_counts.head(MAX_CATEGORIES)
         fig, axes = plt.subplots(1, 2, figsize=(chart_width_inches, chart_width_inches * 0.45))
         ypos = range(len(shown))
-        # "2.0" -> "2": a numeric column with blanks is read as float
-        labels = [(str(v)[:-2] if str(v).endswith('.0') else str(v))[:30] for v in shown.index]
+        labels = [str(v)[:30] for v in shown.index]
         ax = axes[0]
         ax.barh(ypos, shown.values)
         ax.set_yticks(ypos)
@@ -486,7 +455,7 @@ for col in selected_columns:
         hidden = len(value_counts) - len(shown)
         guide_entries.append((col, data_type.lower(), len(col_data), False, hidden))
         with open(log_file, "a") as log:
-            log.write("  Unique values: {}\\n".format(df[col].nunique()))
+            log.write("  Unique values: {}\\n".format(_canon.nunique()))
             log.write("  Top 5 values: {}\\n".format(dict(value_counts.head(5))))
     
     # Save individual image
@@ -595,7 +564,7 @@ def visualization_script(
             "# Option 2: Airlock sample - (no airlock node was provisioned for this cohort)\n"
         )
 
-    return f"""
+    return _with_loader(f"""
 ###############################################################################
 # USER-CONFIGURABLE SECTION
 # Modify the settings below to customize the visualization
@@ -641,24 +610,25 @@ import matplotlib.pyplot as plt
 import numpy as np
 import os
 
-# Helper function to load data from CSV or SPSS files
+# @@TABLE_LOADER@@
+
+# Every value is read as the text the file holds (SPSS: as SPSS displays it,
+# codes rather than labels); numbers are parsed where they are charted.
 def load_data(file_path, source_name):
-    # Try CSV first
     try:
-        return pd.read_csv(file_path)
-    except Exception as csv_error:
-        # Try SPSS
-        try:
-            return pd.read_spss(file_path)
-        except Exception as spss_error:
-            # Surface a clear, actionable error when the data source is not available
-            raise FileNotFoundError(
-                'Data source "' + source_name + '" was not found at path "' + file_path + '". '
-                'Please check that it has been provisioned. '
-                'If you are in "Development Mode", please check that you have selected it '
-                'from the rightside drop-down menu. '
-                '(CSV error: ' + str(csv_error) + ', SPSS error: ' + str(spss_error) + ')'
-            )
+        data, info = load_table(file_path)
+    except FileNotFoundError as error:
+        # Surface a clear, actionable error when the data source is not available
+        raise FileNotFoundError(
+            'Data source "' + source_name + '" was not found at path "' + file_path + '". '
+            'Please check that it has been provisioned. '
+            'If you are in "Development Mode", please check that you have selected it '
+            'from the rightside drop-down menu. (' + str(error) + ')'
+        )
+    load_notes.extend(info["notes"])
+    return data
+
+load_notes = []
 
 # Output directory (always exists in Decentriq environment)
 output_dir = "/output"
@@ -674,13 +644,19 @@ with open(log_file, "w") as log:
     log.write("Data source name: {{}}\\n".format(DATA_SOURCE_NAME))
     log.write("Data source file: {{}}\\n".format(DATA_FILE))
     log.write("Loaded data: {{}} rows, {{}} columns\\n".format(len(df), len(df.columns)))
-    log.write("Columns: {{}}\\n\\n".format(list(df.columns)))
+    log.write("Columns: {{}}\\n".format(list(df.columns)))
+    for _note in load_notes:
+        log.write("Data loading: {{}}\\n".format(_note))
+    log.write("\\n")
 
-# Load metadata dictionary for categorical detection and variable labels
+# Load metadata dictionary for categorical detection, variable labels and the
+# declared missing codes (left out of every chart and statistic)
 categorical_vars = set()
+missing_codes_by_var = {{}}
 metadata_df = None
 try:
-    metadata_df = pd.read_csv("/input/{cohort_id}_metadata_dictionary")
+    metadata_df, _ = load_table("/input/{cohort_id}_metadata_dictionary")
+    missing_codes_by_var = dictionary_missing_codes(metadata_df)
     with open(log_file, "a") as log:
         log.write("Metadata columns (before upper): {{}}\\n".format(list(metadata_df.columns)))
     metadata_df.columns = metadata_df.columns.str.strip().str.upper()
@@ -792,7 +768,7 @@ COHORT_NAME = "{cohort_id}"
 
 {_PER_COLUMN_FIGURES_BLOCK}
 {generate_mapping_files_section(mapping_files, include_mapping_upload_slot)}
-"""
+""")
 
 
 # ---------------------------------------------------------------------------
@@ -903,7 +879,7 @@ def merge_datasets_script(
         )
     mappings_block = "\n".join(mappings_lines) if mappings_lines else ""
 
-    return f"""###############################################################################
+    return _with_loader(f"""###############################################################################
 # MERGE (POOL) THE COHORTS
 #
 # This node's output is never shown to participants directly. The node
@@ -969,6 +945,8 @@ except Exception as _e:
 
 from cohortpool import pool
 
+# @@TABLE_LOADER@@
+
 # Output directory (always exists in the Decentriq environment)
 output_dir = "/output"
 log_file = os.path.join(output_dir, "merge_datasets_log.txt")
@@ -1003,27 +981,29 @@ with open(log_file, "w") as log:
     log.write("Studies: {{}}\\n".format(list(studies.keys())))
 wlog("merge: starting - {{}} studies ({{}}), {{}} mapping file(s)".format(len(studies), ", ".join(studies), len(mappings)))
 
-# Preprocess: strip leading/trailing spaces from column names in each study's data
-# CSV (written to a cleaned copy under /tmp). Data owners upload raw CSVs whose
-# headers may contain stray spaces (e.g. "Record ID " vs "Record ID"), which would
-# make cohortpool's exact column lookup fail. Nothing else is altered: a study
-# whose patient_id is empty (no ID variable identified for the cohort) is passed
-# through as-is — resolving the patient key is the merge algorithm's job.
-import csv as _csv
+# Preprocess: each study's data is read with the shared reader (CSV in any
+# encoding or separator, SPSS, zip) and handed to cohortpool as a plain UTF-8,
+# comma-separated CSV under /tmp, every value written exactly as read (SPSS:
+# codes, as SPSS displays them). Column names lose stray leading/trailing
+# spaces (e.g. "Record ID " vs "Record ID"), which would make cohortpool's exact
+# column lookup fail. A study whose patient_id is empty (no ID variable
+# identified for the cohort) is passed through as-is - resolving the patient key
+# is the merge algorithm's job.
 for study_id, cfg in studies.items():
     data_path = cfg["data"]
     try:
+        _data, _info = load_table(data_path)
+        _data.columns = [str(col).strip() for col in _data.columns]
         cleaned_path = os.path.join("/tmp", os.path.basename(data_path))
-        with open(data_path, "r", newline="") as src, open(cleaned_path, "w", newline="") as dst:
-            reader = _csv.reader(src)
-            writer = _csv.writer(dst)
-            writer.writerow([col.strip() for col in next(reader)])
-            for row in reader:
-                writer.writerow(row)
+        _data.to_csv(cleaned_path, index=False)
         cfg["data"] = cleaned_path
+        with open(log_file, "a") as log:
+            log.write("{{}}: read as {{}}, {{}} rows x {{}} columns\\n".format(study_id, _info["format"], len(_data), len(_data.columns)))
+            for _note in _info["notes"]:
+                log.write("  {{}}\\n".format(_note))
     except Exception as e:
         with open(log_file, "a") as log:
-            log.write("Failed to clean columns for {{}}: {{}}\\n".format(study_id, e))
+            log.write("Failed to prepare the data of {{}} (passed to cohortpool as uploaded): {{}}\\n".format(study_id, e))
     if not cfg.get("patient_id"):
         with open(log_file, "a") as log:
             log.write("{{}}: no patient-ID column configured; left to the merge algorithm to resolve\\n".format(study_id))
@@ -1163,7 +1143,7 @@ if _paths:
             log.write("  {{}}: {{}}\\n".format(key, path))
 
 wlog("merge: done - pooled_dataset.csv written, {{}} rows x {{}} columns ({{}})".format(len(published_df), len(published_df.columns), published_kind))
-"""
+""")
 
 
 def merged_data_fragment_script(
@@ -1182,7 +1162,7 @@ def merged_data_fragment_script(
     - Replaces `pooled_patient_id` with synthetic IDs (same ID -> same synthetic ID)
     - Splits the data based on the airlock percentage
     - Caps outliers using z-scores (2 std deviations), with statistics computed
-      on the full pooled dataset (numeric columns detected by dtype, binary
+      on the full pooled dataset (numeric columns: every value a number, binary
       0/1 columns excluded)
     - Saves the fragment to output
 
@@ -1196,9 +1176,11 @@ def merged_data_fragment_script(
     Returns:
         The Python script as a string.
     """
-    return f"""import pandas as pd
+    return _with_loader(f"""import pandas as pd
 import numpy as np
 import os
+
+# @@TABLE_LOADER@@
 
 # Output directory (always exists in Decentriq environment)
 output_dir = "/output"
@@ -1218,7 +1200,8 @@ def wlog(message):
 
 # Read the pooled dataset produced by the merge node (mounted under /input)
 wlog("merged-data-fragment: loading pooled_dataset.csv from the merge node")
-df = pd.read_csv("/input/{merge_node_name}/pooled_dataset.csv")
+# Read as text: every value is written to the fragment exactly as the merge wrote it
+df, _ = load_table("/input/{merge_node_name}/pooled_dataset.csv")
 wlog("merged-data-fragment: loaded {{}} rows x {{}} columns; de-identifying".format(len(df), len(df.columns)))
 
 with open(log_file, "a") as log:
@@ -1278,20 +1261,18 @@ split_index = int(len(df_full) * split_fraction)
 df_fragment = df_full.iloc[:split_index].copy()
 
 # Identify numeric variables for outlier capping. The pooled dataset has no single
-# metadata dictionary, so detect by dtype and exclude binary 0/1 indicator columns
-# (cohortpool emits many of those) and the ID/study columns.
+# metadata dictionary, so a column is numeric when every value in it is a number;
+# binary 0/1 indicator columns (cohortpool emits many of those) and the ID/study
+# columns are left out.
 excluded_cols = {{'synthetic_id', 'study_id'}}
 numeric_vars = []
 for col in df_full.columns:
     if col.lower().strip() in excluded_cols:
         continue
-    col_data = pd.to_numeric(df_full[col], errors='coerce')
-    if col_data.notna().sum() == 0:
+    if not is_numeric_column(df_full[col]):
         continue
-    if not pd.api.types.is_numeric_dtype(df_full[col]):
-        continue
-    unique_vals = set(col_data.dropna().unique())
-    if len(unique_vals) <= 2 and unique_vals.issubset({{0, 1, 0.0, 1.0}}):
+    unique_vals = set(present_tokens(df_full[col]).map(canonical_token).unique())
+    if len(unique_vals) <= 2 and unique_vals.issubset({{'0', '1'}}):
         continue
     numeric_vars.append(col)
 
@@ -1299,42 +1280,18 @@ with open(log_file, "a") as log:
     log.write("\\nIdentified {{}} numeric variables for outlier capping\\n".format(len(numeric_vars)))
 
 # Outlier capping using z-scores (2 standard deviations)
-# Calculate statistics on FULL pooled dataset, cap on fragment only
+# Calculate statistics on FULL pooled dataset, cap on fragment only; values
+# inside the limits keep their exact text.
 Z_THRESHOLD = 2.0
 outlier_stats = []
 
 for var in numeric_vars:
     try:
-        full_values = pd.to_numeric(df_full[var], errors='coerce')
-        fragment_values = pd.to_numeric(df_fragment[var], errors='coerce')
-
-        mean_val = full_values.mean()
-        median_val = full_values.median()
-        std_val = full_values.std()
-
-        if pd.isna(std_val) or std_val == 0:
+        df_fragment[var], stats = cap_outliers(df_full[var], df_fragment[var], z=Z_THRESHOLD)
+        if stats is None:
             continue
-
-        lower_limit = mean_val - (Z_THRESHOLD * std_val)
-        upper_limit = mean_val + (Z_THRESHOLD * std_val)
-
-        outliers_below = (fragment_values < lower_limit).sum()
-        outliers_above = (fragment_values > upper_limit).sum()
-        total_capped = outliers_below + outliers_above
-
-        df_fragment[var] = fragment_values.clip(lower=lower_limit, upper=upper_limit)
-
-        outlier_stats.append({{
-            'variable': var,
-            'mean': mean_val,
-            'median': median_val,
-            'std': std_val,
-            'lower_limit': lower_limit,
-            'upper_limit': upper_limit,
-            'capped_below': outliers_below,
-            'capped_above': outliers_above,
-            'total_capped': total_capped
-        }})
+        stats['variable'] = var
+        outlier_stats.append(stats)
     except Exception as e:
         with open(log_file, "a") as log:
             log.write("Error processing variable {{}}: {{}}\\n".format(var, e))
@@ -1364,7 +1321,7 @@ with open(log_file, "a") as log:
     log.write("Fragment size: {{}} rows out of {{}} total rows ({{:.1f}}%)\\n".format(len(df_fragment), len(df_full), len(df_fragment)/len(df_full)*100 if len(df_full) else 0))
 
 wlog("merged-data-fragment: done - dataset.csv written, {{}} of {{}} rows".format(len(df_fragment), len(df_full)))
-"""
+""")
 
 
 def merged_airlock_example_script(preview_node_name: str, merge_node_name: str) -> str:
@@ -1387,7 +1344,7 @@ def merged_airlock_example_script(preview_node_name: str, merge_node_name: str) 
     Returns:
         The Python script as a string.
     """
-    return f"""###############################################################################
+    return _with_loader(f"""###############################################################################
 # EXAMPLE ANALYSIS - THE MERGED DATASET
 #
 # A worked example you can RUN AS IS and copy as the starting point of your
@@ -1427,6 +1384,8 @@ import pandas as pd
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+
+# @@TABLE_LOADER@@
 
 
 def wlog(message):
@@ -1472,7 +1431,11 @@ def is_id_column(name):
 
 
 wlog("example-analysis: reading the merged dataset")
-df = pd.read_csv(INPUT_PATH)
+# load_table reads every value as the text the file holds (nothing guessed into
+# floats); blanks become NaN here so that notna()/dropna() below count them, and
+# numbers are parsed where they are drawn (pd.to_numeric).
+df, _ = load_table(INPUT_PATH)
+df = df.replace("", np.nan)
 wlog("example-analysis: loaded {{}} rows x {{}} columns; counting".format(len(df), len(df.columns)))
 
 # ---- Every column with its counts --------------------------------------------
@@ -1663,7 +1626,7 @@ else:
 
 wlog("example-analysis: done - {{}} columns plotted over {{}} overview page(s) and {{}} per-study page(s)".format(
     len(PLOT_COLUMNS), pages, strat_pages))
-"""
+""")
 
 
 def merged_data_overview_script(
@@ -1714,7 +1677,7 @@ def merged_data_overview_script(
 # compute the merge and the fragment first, which populates the airlock for
 # Development-mode use."""
 
-    return f"""###############################################################################
+    return _with_loader(f"""###############################################################################
 # RUN THE MERGE ON {n_cohorts} COHORTS AND CREATE THE AIRLOCK (WITH THE MERGED DATASET'S FIGURES)
 #
 {name_note}
@@ -1753,6 +1716,8 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
+# @@TABLE_LOADER@@
+
 # Output directory (always exists in Decentriq environment)
 output_dir = "/output"
 report_file = os.path.join(output_dir, "merged_data_overview.txt")
@@ -1786,7 +1751,9 @@ with open(report_file, "w") as report:
         df = None
     else:
         size_bytes = os.path.getsize(pooled_path)
-        df = pd.read_csv(pooled_path)
+        # Read as text (nothing guessed into floats); blanks become NaN for the counts
+        df, _ = load_table(pooled_path)
+        df = df.replace("", np.nan)
         wlog("merged-data-overview: pooled dataset loaded - {{}} rows x {{}} columns; computing completeness".format(len(df), len(df.columns)))
         report.write("File: pooled_dataset.csv ({{:.2f}} KB)\\n".format(size_bytes / 1024))
         report.write("Rows (patients): {{:,}}\\n".format(len(df)))
@@ -1842,6 +1809,7 @@ with open(log_file, "w") as log:
 # to the data (binary or non-numeric columns), titles carry no label or domain.
 metadata_df = None
 categorical_vars = set()
+missing_codes_by_var = {{}}
 
 
 def get_var_label(var_name):
@@ -1906,7 +1874,7 @@ with open(report_file, "a") as report:
     report.write("OVERVIEW COMPLETE\\n")
 
 wlog("merged-data-overview: done - {{}} PNG chart(s) drawn, {{}} PDF report(s) copied, {{}} other files kept inside the enclave".format(len(saved_charts), len(copied), len(skipped)))
-"""
+""")
 
 
 def exploration_script() -> str:
