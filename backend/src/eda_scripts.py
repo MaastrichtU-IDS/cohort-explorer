@@ -6,6 +6,8 @@ from pathlib import Path as _Path
 # The shared reader of cohort data files (CSV, SPSS, zip), pasted into every
 # script below that reads the cohort data. See dcr_table_loader.py.
 _TABLE_LOADER = _Path(__file__).with_name("dcr_table_loader.py").read_text(encoding="utf-8")
+# The clean-room data-quality checks (c2) and their report (c3); see dcr_quality_checks.py.
+_QUALITY_CHECKS = _Path(__file__).with_name("dcr_quality_checks.py").read_text(encoding="utf-8")
 
 
 # Shared helper code injected into both c2 and c3 via the {shared_helpers}
@@ -442,6 +444,7 @@ from pprint import pprint
 import zipfile
 import tempfile
 {shared_helpers}
+{quality_checks}
 
 # Load dictionary
 dictionary = decentriq_util.read_tabular_data("/input/{cohort_id}-metadata")
@@ -459,8 +462,11 @@ dictionary[vartype_col] = dictionary[vartype_col].str.strip().str.lower()
 # Load the data as raw text. Nothing is auto-converted: a blank cell arrives
 # as '' and literal strings such as "NA" stay literal, so we - not pandas -
 # decide what counts as missing.
-load_notes = []
-data, load_notes = load_data_as_text("/input/{cohort_id}", load_notes)
+data, _load_info = load_table("/input/{cohort_id}")
+load_notes = list(_load_info["notes"])
+# Row numbers in the data-quality report are those a data owner finds in the
+# file: the spreadsheet row of a CSV (the header is row 1), the case of SPSS.
+_row_offset = 1 if _load_info["format"] == "spss" else 2
 
 data.columns = [str(c).lower().strip() for c in data.columns]
 
@@ -477,6 +483,8 @@ data.columns = [str(c).lower().strip() for c in data.columns]
 # categorical_dict = dictionary[dictionary['CATEGORICAL'].astype(str).str.contains(include_pattern, regex=True)]
 
 vars_to_process = {}
+# What the data-quality checks need of each variable (see run_quality_checks).
+qc_variables = {}
 # Prepare to extract classes and their meanings, along with MIN, MAX, and VAR TYPE
 vars_details = {}
 mismatched_types = {}
@@ -547,6 +555,8 @@ for index, row in dictionary.iterrows():
               "-> inferred '%s'" % (variable_name, type_info['number_rate'] * 100, type_info['date_rate'] * 100, t))
 
     vars_to_process[variable_name] = t
+    qc_variables[variable_name] = {'type': t, 'declared': var_type, 'codes': list(missing_codes),
+                                   'type_info': type_info}
 
     # Declared (dictionary) against detected (data) type. Coded INT/FLOAT and
     # few-valued STR variables legitimately come out categorical.
@@ -622,6 +632,25 @@ for index, row in dictionary.iterrows():
             % (completeness['n_invalid'], t)
         )
 
+# ---- Data-quality checks on the full data (dcr_quality_checks) ----------------
+# Every finding names its rows and values; c3 adds its processing notes and
+# writes the report (data_quality_report.txt, data_quality_issues.csv).
+try:
+    _quality_issues = run_quality_checks(data, dictionary, qc_variables, load_notes, _row_offset)
+except Exception as _e:
+    print("Data-quality checks failed:", _e)
+    _quality_issues = [{"source": "clean room", "category": "processing", "type": "processing.note",
+                        "label": "Processing note", "spec": "", "level": "info", "variable": "",
+                        "message": "The data-quality checks failed: %s" % _e, "n_affected": None,
+                        "pct_affected": None, "cells": []}]
+with open('/output/data_quality_issues.json', 'w', encoding='utf-8') as _fh:
+    json.dump({"cohort": "{cohort_id}", "n_rows": int(len(data)), "n_columns": int(len(data.columns)),
+               "format": _load_info["format"], "files": _load_info.get("files"),
+               "row_numbering": ("SPSS case numbers" if _row_offset == 1 else
+                                 "spreadsheet rows of the data file (the header is row 1)"),
+               "issues": _quality_issues}, _fh, indent=1)
+print("Data-quality checks: %d issue(s) written" % len(_quality_issues))
+
 json_dir = '/output/'
 
 # Save all variable details to a JSON file
@@ -640,8 +669,9 @@ with open(data_issues_json_path, 'w') as json_file:
     json.dump(all_data_issues, json_file, indent=4)
 pprint(all_data_issues)
 """
-    return raw_script.replace("{shared_helpers}", _SHARED_HELPERS).replace("{cohort_id}", cohort_id)
-
+    return (raw_script.replace("{shared_helpers}", _SHARED_HELPERS)
+            .replace("{quality_checks}", _QUALITY_CHECKS)
+            .replace("{cohort_id}", cohort_id))
 
 
 def c3_eda_data_profiling(cohort_id: str, stratifier_config: dict | None = None) -> str:
@@ -675,6 +705,7 @@ import tempfile
 import os
 warnings.filterwarnings('ignore')
 {shared_helpers}
+{quality_checks}
 {chart_style}
 
 # Study/cohort this DCR belongs to; shown on every panel and chart title.
@@ -749,6 +780,8 @@ raw_data.columns = [str(c).lower().strip() for c in raw_data.columns]
 for _note in load_notes:
     data_issues.append(_note)
 
+# Notes from here on are c3's own (processing): they go to the report's last section.
+_c3_notes_start = len(data_issues)
 n_rows_total = int(len(raw_data))
 completeness_by_var = {}
 # Columns are collected first and concatenated once: assigning 1400 columns one
@@ -2214,8 +2247,40 @@ except Exception as e:
 
 with open('/output/data_issues.json', 'w') as json_file:
     json.dump(data_issues, json_file, indent=4)
+
+# ---- The data-quality report: c2's checks and c3's processing notes ---------
+# c3's notes that only repeat a c2 finding (unreadable values) are left out.
+try:
+    with open("/input/c2_save_to_json/data_quality_issues.json", encoding="utf-8") as _fh:
+        _quality = json.load(_fh)
+except Exception as _e:
+    _quality = {"issues": [], "error": str(_e)}
+_quality_issues = list(_quality.get("issues") or [])
+if _quality.get("error"):
+    _quality_issues.append({"source": "clean room", "category": "processing", "type": "processing.note",
+                            "label": "Processing note", "spec": "", "level": "info", "variable": "",
+                            "message": "c2's data-quality checks could not be read: %s" % _quality["error"],
+                            "n_affected": None, "pct_affected": None, "cells": []})
+for _note in data_issues[_c3_notes_start:]:
+    _note = str(_note)
+    if re.match(r"Column \\S+: (\\d+ value\\(s\\) are present but could not be read|cell-state counts)", _note):
+        continue
+    _quality_issues.append({"source": "clean room", "category": "processing", "type": "processing.note",
+                            "label": "Processing note", "spec": "", "level": "info", "variable": "",
+                            "message": _note, "n_affected": None, "pct_affected": None, "cells": []})
+try:
+    write_quality_report(
+        _quality_issues, "/output/data_quality_report.txt", "/output/data_quality_issues.csv",
+        "DATA QUALITY REPORT - {cohort_id}",
+        ["Generated in the data clean room on %s, from the full data and the data dictionary." % datetime.now().strftime('%d.%m.%Y'),
+         "Data: %s rows, %s columns, read as %s." % (_quality.get("n_rows", "?"), _quality.get("n_columns", "?"), _quality.get("format", "?")),
+         "Row numbers are %s." % _quality.get("row_numbering", "the rows of the data file"),
+         "The same issues, one per line, are in data_quality_issues.csv."])
+except Exception as _e:
+    print("Failed to write the data-quality report:", _e)
 """
     return (raw_script.replace("{shared_helpers}", _SHARED_HELPERS)
+            .replace("{quality_checks}", _QUALITY_CHECKS)
             .replace("{chart_style}", _CHART_STYLE_HELPERS)
             .replace("{stratifier_config}", _json.dumps(_cfg))
             .replace("{cohort_id}", cohort_id))

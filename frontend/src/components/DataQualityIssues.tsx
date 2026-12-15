@@ -37,6 +37,9 @@ export interface Issue {
   omop_id?: string | number | null;
   concept_code?: string | null;
   stale?: boolean;
+  // "clean_room": found by the checks run inside the data clean room on the
+  // full data, of a kind the dashboard's own checks did not find.
+  source?: string | null;
   // Whether the variable has a distribution chart from the profiling.
   has_chart?: boolean;
   // A dictionary syntax issue: the upload validation would reject the dictionary.
@@ -607,9 +610,15 @@ export function CohortIssuesView({data, cohort, quietTags = false, topRight, bel
       ) : (
         <span className="whitespace-pre-wrap">{i.message}</span>
       )}
-      {i.stale && (
-        <div className="mt-1">
-          <span className="badge badge-warning badge-xs">dictionary changed since this was checked</span>
+      {(i.stale || i.source === 'clean_room') && (
+        <div className="mt-1 flex flex-wrap gap-1">
+          {i.source === 'clean_room' && (
+            <span className="badge badge-info badge-xs"
+                  title="Found by the checks run inside the data clean room on the full data; the rows and values are those of the data file. Full list in data_quality_report.txt.">
+              found in the clean room
+            </span>
+          )}
+          {i.stale && <span className="badge badge-warning badge-xs">dictionary changed since this was checked</span>}
         </div>
       )}
     </>

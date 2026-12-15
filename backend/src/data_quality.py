@@ -111,10 +111,13 @@ ISSUE_TYPES: dict[str, tuple[str, str, str, Optional[str]]] = {
     "integrity.column_not_in_dictionary": ("integrity", "Column not in dictionary", "A data column with no dictionary entry.", "I2"),
     "integrity.type_contradicted": ("integrity", "Type contradicted", "The values of a variable are not of its VARTYPE, such as numbers in a DATETIME variable.", "I3"),
     "integrity.unreadable_values": ("integrity", "Values not readable", "Some values of a variable could not be read as its type.", "I3"),
+    "integrity.mixed_content": ("integrity", "Mixed content", "A variable holds both numbers or dates and text, too many of each for either to be a stray value (found in the clean room).", "I3"),
     "integrity.mixed_formats": ("integrity", "Mixed value formats", "A variable mixes date formats, day-first and month-first dates, or decimal points and decimal commas.", "I4"),
+    "integrity.date_order": ("integrity", "Month-first dates", "Dates read month first (mm/dd/yyyy), or a column mixing both orders, where dd/mm/yyyy is expected (found in the clean room).", "I4"),
     "integrity.duplicate_rows": ("integrity", "Duplicate records", "Rows that are exact copies of an earlier row.", "I5"),
     "integrity.duplicate_ids": ("integrity", "Duplicate participant IDs", "A few participants appear on more than one row where each should have one.", "I5"),
     "integrity.record_structure": ("integrity", "Record structure", "Rows per participant do not fit the layout the dictionary describes.", "I6"),
+    "integrity.file_reading": ("integrity", "How the file was read", "Something the reader had to decide or could not do while reading the data file in the clean room: SPSS display rounding, dates without a date format, an encoding other than UTF-8.", None),
     "completeness.high_missingness": ("completeness", "Missing values", "The proportions of a variable's cells that are empty and that hold a missing code, reported separately (a measurement; over all rows, since the visit-aware denominator needs the DCR).", "C1"),
     "completeness.count_mismatch": ("completeness", "Count vs dictionary", "The relative difference between the data's non-missing or missing count and the dictionary's COUNT or NA, each reported separately.", "C2"),
     "completeness.count_total_inconsistent": ("completeness", "COUNT + NA inconsistent", "COUNT + NA on a row differs from the number of records.", "C2"),
@@ -187,6 +190,9 @@ EXAMPLES: dict[str, str] = {
     "integrity.type_contradicted": "VARTYPE DATETIME, but the column holds plain numbers such as 1998.",
     "integrity.unreadable_values": "A FLOAT column holding '<40' or 'n/a' in a few cells.",
     "integrity.mixed_formats": "Dates as '2020-01-05' and '05/01/2020' in one column; '12.5' and '12,5'.",
+    "integrity.mixed_content": "A column of lab values in which a third of the cells hold text such as 'see report'.",
+    "integrity.date_order": "Dates such as '03/15/2020' in a cohort whose dates are expected as dd/mm/yyyy.",
+    "integrity.file_reading": "SPSS variable weight shown with one decimal (F6.1) while 38 values hold more.",
     "integrity.duplicate_rows": "Two rows identical in every column.",
     "integrity.duplicate_ids": "A participant on two rows in data that has one row per participant.",
     "integrity.record_structure": "A third of participants on several rows, while the dictionary has one column per visit.",
@@ -233,6 +239,9 @@ TYPE_LEVELS: dict[str, str] = {
     "integrity.mixed_formats": "moderate",
     "integrity.record_structure": "moderate",
     "integrity.unreadable_values": "low",
+    "integrity.mixed_content": "moderate",
+    "integrity.date_order": "moderate",
+    "integrity.file_reading": "low",
     # Dictionary checks the upload does not make: not "high" like the syntax
     # issues that block an upload.
     "syntax.units_on_non_numeric": "low",
@@ -945,6 +954,73 @@ _integrity_lock = threading.Lock()
 _integrity_cache: dict[str, Any] = {"signature": None, "issues": None}
 
 
+# ---------------------------------------------------------------------------
+# Issues found in the clean room
+# ---------------------------------------------------------------------------
+
+# Written by the profiling's c3 node from c2's checks on the full data
+# (dcr_quality_checks.py), and downloaded with the rest of its output.
+CLEAN_ROOM_ISSUES_FILE = "data_quality_issues.csv"
+# Categories of the clean-room file that are issues; its "reading" and
+# "processing" lines are notes, shown only in the file itself.
+_CLEAN_ROOM_CATEGORIES = {"integrity", "completeness", "plausibility", "values"}
+# Rows listed in a clean-room issue's message on the page (all are in the file).
+_CLEAN_ROOM_ROWS_SHOWN = 10
+
+
+def _clean_room_issues(existing: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The clean room's findings that the engine has not made: an issue of a
+    type the engine already reports for the same cohort and variable (for the
+    whole dataset: the same type) is left out. The rest come with
+    source "clean_room"; their messages name the rows and values concerned."""
+    from src.upload import get_latest_datadictionary
+    covered = {(i["cohort"], i["type"], (i.get("variable") or "").strip().lower()) for i in existing}
+    covered_types = {(i["cohort"], i["type"]) for i in existing}
+    folder = settings.data_folder
+    if not os.path.isdir(folder):
+        return []
+    out: list[dict[str, Any]] = []
+    for name in sorted(os.listdir(folder)):
+        path = os.path.join(folder, name, CLEAN_ROOM_ISSUES_FILE)
+        if not name.startswith("dcr_output_") or not os.path.isfile(path):
+            continue
+        cohort = name[len("dcr_output_"):]
+        checked_at = datetime.fromtimestamp(os.path.getmtime(path))
+        when = checked_at.strftime("%d.%m.%Y")
+        dictionary_path = get_latest_datadictionary(os.path.join(settings.cohort_folder, cohort))
+        stale = bool(dictionary_path) and datetime.fromtimestamp(os.path.getmtime(dictionary_path)) > checked_at
+        try:
+            table = pd.read_csv(path, dtype=str, keep_default_na=False)
+        except Exception as e:
+            logger.warning("clean-room issues of %s not read: %s", cohort, e)
+            continue
+        for r in table.to_dict("records"):
+            issue_type = r.get("type", "")
+            if r.get("category") not in _CLEAN_ROOM_CATEGORIES or issue_type not in ISSUE_TYPES:
+                continue
+            variable = (r.get("variable") or "").strip() or None
+            if (cohort, issue_type, (variable or "").lower()) in covered:
+                continue
+            if variable is None and (cohort, issue_type) in covered_types:
+                continue
+            rows = [x.strip() for x in (r.get("rows") or "").split(";") if x.strip()]
+            values = [x.strip() for x in (r.get("values") or "").split(";")]
+            listed = []
+            for k, row in enumerate(rows[:_CLEAN_ROOM_ROWS_SHOWN]):
+                value = values[k] if k < len(values) else ""
+                listed.append(f"row {row}" + (f" ({value})" if value.startswith("copy of") else
+                                              (f" '{value}'" if value else "")))
+            n = r.get("n_affected") or ""
+            total = int(n) if n.isdigit() else len(rows)
+            more = f", and {total - len(listed)} more" if total > len(listed) else ""
+            message = r.get("message", "") + (f": {', '.join(listed)}{more}" if listed else "")
+            level = r.get("level") if r.get("level") in LEVEL_RANK else TYPE_LEVELS.get(issue_type, "moderate")
+            out.append({"cohort": cohort, "type": issue_type, "variable": variable, "row": None,
+                        "message": f"{message} (clean room, profiling of {when})", "stale": stale,
+                        "source": "clean_room", "level": level, "level_rank": LEVEL_RANK[level]})
+    return out
+
+
 def _integrity_issues() -> list[dict[str, Any]]:
     from src.suspect_values import _profiling_files, _signature
     files = _profiling_files()
@@ -1342,6 +1418,9 @@ def _collect_all() -> dict[str, Any]:
     value_issues, values_read_at = _value_issues()
     issues += value_issues
     issues += _extended_issues(cohorts)
+    # The clean room's own findings, only where the engine above has not found
+    # the same type of issue for the same variable: marked as such on the page.
+    issues += _clean_room_issues(issues)
     _attach_variable_details(issues)
     # Label, standard concept name and visit from the dictionary itself, which
     # holds them for every cohort whatever the state of the cache.
@@ -1419,6 +1498,8 @@ def _collect_all() -> dict[str, Any]:
 # The notes the profiling enclave writes next to its results, by file name:
 # label for the page. Only these names are ever served.
 DATA_ISSUES_FILES = {
+    "data_quality_report.txt": "data_quality_report.txt (data quality checks run in the clean room)",
+    "data_quality_issues.csv": "data_quality_issues.csv (the same, one issue per line)",
     "data_issues.json": "data_issues.txt (generated during EDA)",
     "data_issues_longitudinal.json": "data_issues_longitudinal.txt (generated during the longitudinal analysis)",
 }

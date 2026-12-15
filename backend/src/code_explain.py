@@ -94,8 +94,10 @@ printed data values count as output too.
 TYPICAL ROOMS (recognise them by node names, but always check against the actual code):
 - Provision / EDA room, created when a cohort is uploaded: `c1_data_dict_check` (compares the \
 dataset's columns with the dictionary), `c2_save_to_json` (saves variable details and data \
-issues as JSON), `c3_eda_data_profiling` (per-variable statistics and charts for the \
-catalogue), `longitudinal_analysis` (statistics across visits), `shuffle_data` (builds a \
+issues as JSON, and runs the data-quality checks on the full data, naming the rows and values \
+concerned), `c3_eda_data_profiling` (per-variable statistics and charts for the catalogue, \
+and the data-quality report: data_quality_report.txt by category and type, \
+data_quality_issues.csv one issue per line), `longitudinal_analysis` (statistics across visits), `shuffle_data` (builds a \
 shuffled sample, at most 500 rows or 10% of the data: values are shuffled independently column by \
 column, so each column keeps its distribution but every relation between columns is destroyed and \
 rows no longer describe real people - its stated purpose is to let analysts check that their code \
