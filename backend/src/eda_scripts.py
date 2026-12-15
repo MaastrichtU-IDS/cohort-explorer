@@ -1,6 +1,11 @@
 """Exploratory Data Analysis (EDA) module."""
 
 import json as _json
+from pathlib import Path as _Path
+
+# The shared reader of cohort data files (CSV, SPSS, zip), pasted into every
+# script below that reads the cohort data. See dcr_table_loader.py.
+_TABLE_LOADER = _Path(__file__).with_name("dcr_table_loader.py").read_text(encoding="utf-8")
 
 
 # Shared helper code injected into both c2 and c3 via the {shared_helpers}
@@ -12,7 +17,7 @@ import json as _json
 #   empty          - blank / whitespace-only cell, nothing was recorded
 #   coded_missing  - matches a missing code declared in the data dictionary
 #   invalid        - a value is present but does not fit the expected type
-_SHARED_HELPERS = '''
+_SHARED_HELPERS = _TABLE_LOADER + '''
 import math as _math
 import re as _re
 
@@ -99,83 +104,6 @@ def _parse_missing_codes(raw_value):
                 out.append(code)
     return out
 
-def _read_csv_as_text(path):
-    # dtype=str + keep_default_na=False + na_values=[] means pandas performs no
-    # NA conversion at all: an empty cell arrives as '' and strings such as
-    # "NA" or "NaN" stay literal. We decide what counts as missing, not pandas.
-    return pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[], low_memory=False)
-
-def _spss_as_text(path, notes):
-    # Prefer pyreadstat so that SPSS *user-defined* missing values survive as
-    # their declared codes; only SPSS system-missing becomes a blank cell.
-    try:
-        import pyreadstat
-        df, meta = pyreadstat.read_sav(path, user_missing=True)
-        notes.append("SPSS file read with user-defined missing values preserved (pyreadstat).")
-    except Exception as e:
-        df = pd.read_spss(path)
-        notes.append(
-            "SPSS file read via pandas fallback (%s). User-defined missing values may already "
-            "have been converted to blanks, so 'coded missing' counts could be understated." % str(e)
-        )
-    out = pd.DataFrame(index=df.index)
-    for c in df.columns:
-        col = df[c]
-        out[c] = col.map(lambda x: '' if (x is None or (isinstance(x, float) and _math.isnan(x))) else str(x))
-    return out
-
-def load_data_as_text(file_path, notes=None):
-    # Returns a DataFrame where every cell is a string and blank cells are ''.
-    if notes is None:
-        notes = []
-    try:
-        return _read_csv_as_text(file_path), notes
-    except Exception as csv_error:
-        try:
-            return _spss_as_text(file_path, notes), notes
-        except Exception as spss_error:
-            try:
-                with tempfile.TemporaryDirectory() as tmpdir:
-                    with zipfile.ZipFile(file_path, 'r') as zip_ref:
-                        zip_ref.extractall(tmpdir)
-                    data_files = []
-                    for root, dirs, files in os.walk(tmpdir):
-                        for fn in files:
-                            if fn.endswith(('.csv', '.sav', '.CSV', '.SAV')):
-                                data_files.append(os.path.join(root, fn))
-                    if not data_files:
-                        raise ValueError("No CSV or SPSS files found in the zip archive")
-                    data_files = sorted(data_files)
-                    frames = []
-                    headers = None
-                    for data_file in data_files:
-                        if data_file.lower().endswith('.csv'):
-                            d = _read_csv_as_text(data_file)
-                        else:
-                            d = _spss_as_text(data_file, notes)
-                        cols = [str(c).strip().lower() for c in d.columns]
-                        if headers is None:
-                            headers = cols
-                            first_file = os.path.basename(data_file)
-                        elif set(cols) != set(headers):
-                            only_first = sorted(set(headers) - set(cols))
-                            only_this = sorted(set(cols) - set(headers))
-                            raise ValueError(
-                                "Header mismatch between files in the archive; refusing to continue. "
-                                "'%s' vs '%s'. Columns only in the first file: %s. "
-                                "Columns only in this file: %s."
-                                % (first_file, os.path.basename(data_file), only_first, only_this)
-                            )
-                        frames.append(d)
-                    if not frames:
-                        raise ValueError("Could not read any files from the zip archive")
-                    return pd.concat(frames, ignore_index=True), notes
-            except Exception as zip_error:
-                raise ValueError(
-                    "Could not read file as CSV, SPSS, or ZIP. CSV error: %s, SPSS error: %s, ZIP error: %s"
-                    % (csv_error, spss_error, zip_error)
-                )
-
 def candidate_tokens(raw, missing_codes):
     # Tokens that are neither blank nor a declared missing code, i.e. the values
     # that should be used when inferring a variable's type.
@@ -209,16 +137,15 @@ def classify_series(raw, missing_codes, typ):
     rest_mask = (~empty_mask) & (~coded_mask)
     candidate = txt[rest_mask]
 
-    if typ in ('int', 'float'):
-        parsed = pd.to_numeric(candidate, errors='coerce')
-        valid = parsed.dropna()
-        if typ == 'int':
-            try:
-                valid = valid.astype('Int64')
-            except Exception:
-                pass
+    if typ == 'int':
+        # Exact integers; a column with a non-integer among them is a float one.
+        valid = parse_integers(candidate).dropna()
+        if len(valid) < len(candidate):
+            valid = parse_numbers(candidate).dropna()
+    elif typ == 'float':
+        valid = parse_numbers(candidate).dropna()
     elif typ == 'date':
-        parsed = pd.to_datetime(candidate, errors='coerce')
+        parsed, _date_info = parse_dates(candidate)
         valid = parsed.dropna()
     else:
         valid = candidate.map(_canon_value_token).astype(object)
@@ -513,50 +440,7 @@ import zipfile
 import os
 import tempfile
 
-# Helper function to load data from CSV, SPSS, or zipped files
-def load_data(file_path):
-    # Try CSV first
-    try:
-        return pd.read_csv(file_path)
-    except Exception as csv_error:
-        # Try SPSS
-        try:
-            return pd.read_spss(file_path)
-        except Exception as spss_error:
-            # Try as zip file
-            try:
-                with tempfile.TemporaryDirectory() as tmpdir:
-                    with zipfile.ZipFile(file_path, 'r') as zip_ref:
-                        zip_ref.extractall(tmpdir)
-                    
-                    # Find all CSV and SPSS files in the extracted directory
-                    data_files = []
-                    for root, dirs, files in os.walk(tmpdir):
-                        for file in files:
-                            if file.endswith(('.csv', '.sav', '.CSV', '.SAV')):
-                                data_files.append(os.path.join(root, file))
-                    
-                    if not data_files:
-                        raise ValueError("No CSV or SPSS files found in the zip archive")
-                    
-                    # Read and concatenate all files
-                    dfs = []
-                    for data_file in data_files:
-                        try:
-                            if data_file.lower().endswith('.csv'):
-                                dfs.append(pd.read_csv(data_file))
-                            else:
-                                dfs.append(pd.read_spss(data_file))
-                        except Exception as e:
-                            print(f"Warning: Could not read {data_file}: {e}")
-                    
-                    if not dfs:
-                        raise ValueError("Could not read any files from the zip archive")
-                    
-                    # Concatenate all dataframes
-                    return pd.concat(dfs, ignore_index=True)
-            except Exception as zip_error:
-                raise ValueError(f"Could not read file as CSV, SPSS, or ZIP. CSV error: {csv_error}, SPSS error: {spss_error}, ZIP error: {zip_error}")
+{table_loader}
 
 # Load the metadata dictionary
 dictionary_df = decentriq_util.read_tabular_data("/input/{cohort_id}-metadata")
@@ -568,7 +452,7 @@ except:
 print("metadata variable names: ", [v for v in dictionary_df[varname_col]])
 
 # Load the dataset using the helper function
-dataset_df = load_data("/input/{cohort_id}")
+dataset_df, _load_info = load_table("/input/{cohort_id}")
     
     
 
@@ -585,7 +469,7 @@ pd.DataFrame({'In Dataset Not in Dictionary': list(in_dataset_not_in_dictionary)
 pd.DataFrame({'In Dictionary Not in Dataset': list(in_dictionary_not_in_dataset)}).to_csv("/output/in_dictionary_not_in_dataset.csv",index = False)
 #print("variable names: ", [v for v in dictionary_df[varname_col]])
 """
-    return raw_script.replace("{cohort_id}", cohort_id)
+    return raw_script.replace("{table_loader}", _TABLE_LOADER).replace("{cohort_id}", cohort_id)
 
 
 def c2_save_to_json(cohort_id: str) -> str:
@@ -597,49 +481,6 @@ from pprint import pprint
 import zipfile
 import tempfile
 {shared_helpers}
-
-def _column_is_date(series):
-    try:
-        pd.to_datetime(series)
-        return True
-    except:
-        return False
-
-def _column_is_float(series):
-    try:
-        non_na = series.dropna()
-        float_series = non_na.astype(float)
-        return True
-    except:
-        return False
-
-def _column_is_numeric(series):
-    #meaning integers (handles negatives and trailing .0)
-    import re
-    _int_re = re.compile(r'^[+-]?\\d+(\\.0+)?$')
-    try:
-        non_na = series.dropna()
-        if len(non_na) == 0:
-            return False
-        return non_na.apply(lambda x: bool(_int_re.match(str(x).strip()))).all()
-    except:
-        return False
-        
-def _cast_col(series, typ):
-    if typ == 'date':
-        ns = pd.to_datetime(series, errors='coerce').dt.date
-    elif typ == 'int':
-        ns = pd.to_numeric(series, errors='coerce').astype('Int64')
-    elif typ == 'float':
-        ns = pd.to_numeric(series, errors='coerce')
-    else:
-        print("unrecognized type")
-        return series, []
-    invalid_cells = []
-    for i, (c1, c2) in enumerate(zip(series, ns)):
-        if pd.notna(c1) and pd.isna(c2):
-            invalid_cells.append(i)
-    return ns, invalid_cells
 
 # Load dictionary
 dictionary = decentriq_util.read_tabular_data("/input/{cohort_id}-metadata")
@@ -728,50 +569,44 @@ for index, row in dictionary.iterrows():
     # code, so that codes like 999 cannot distort the inference.
     cands = candidate_tokens(data[variable_name], missing_codes)
 
+    # The type is read from the values themselves: the dictionary's VAR TYPE is
+    # often wrong (a birth year declared DATETIME), so it is only compared with
+    # what the data shows, and disagreements are reported below.
+    t, type_info = infer_column_type(cands)
     if is_categorical_by_dict:
         t = 'categorical'
-    elif len(cands) == 0:
-        t = 'categorical'
-    elif _column_is_numeric(cands):
-        t = 'int' if cands.nunique() > 9 else 'categorical'
-    elif _column_is_float(cands):
-        t = 'float'
-    elif _column_is_date(cands):
-        t = 'date'
-    elif cands.nunique() <= 20:
-        #few distinct values, none of the clean types matched: categorical
-        print("The following variable deemed categorical by process of elimination: ", variable_name)
-        t = 'categorical'
-    else:
-        # High-cardinality mixed content. The clean checks above require EVERY
-        # candidate to parse, so one stray annotation ("n/a", "12,5", "<40")
-        # used to push the whole column into "assume float", marking 100% of a
-        # genuinely textual column invalid. Decide by parse RATE instead: a
-        # column that is mostly numbers is numeric with a few invalid cells; a
-        # column that is mostly words is free text.
-        _num_rate = float(pd.to_numeric(cands, errors='coerce').notna().mean())
-        try:
-            _date_rate = float(pd.to_datetime(cands, errors='coerce').notna().mean())
-        except Exception:
-            _date_rate = 0.0
-        if _num_rate >= 0.5 and _num_rate >= _date_rate:
-            t = 'float'
-        elif _date_rate >= 0.5:
-            t = 'date'
-        else:
-            t = 'text'
+    elif t == 'text':
         msg = ("Mixed-content variable %s: %.0f%% of non-missing values parse as numeric, "
-               "%.0f%% as dates -> inferred '%s'" % (variable_name, _num_rate * 100, _date_rate * 100, t))
+               "%.0f%% as dates -> inferred 'text'" % (variable_name, type_info.get('number_rate', 0) * 100,
+                                                      type_info.get('date_rate', 0) * 100))
         print(msg)
-        if t == 'text':
-            mismatched_types[variable_name + "-text"] = msg
+        mismatched_types[variable_name + "-text"] = msg
+    elif t in ('int', 'float', 'date') and 'number_rate' in type_info:
+        print("Mixed-content variable %s: %.0f%% of non-missing values parse as numeric, %.0f%% as dates "
+              "-> inferred '%s'" % (variable_name, type_info['number_rate'] * 100, type_info['date_rate'] * 100, t))
 
     vars_to_process[variable_name] = t
 
-    #find the mismatches between declared types (in data dictionary) and inferred types:
-    if ((var_type.lower() == "datetime" and t != "date") or
-        (var_type.lower() == "str" and t not in ("categorical", "text"))):
+    # Declared (dictionary) against detected (data) type. Coded INT/FLOAT and
+    # few-valued STR variables legitimately come out categorical.
+    _declared = str(var_type).strip().lower()
+    _fits = {'int': ('int', 'float', 'categorical'), 'float': ('int', 'float', 'categorical'),
+             'str': ('categorical', 'text'), 'datetime': ('date',)}
+    if _declared in _fits and t not in _fits[_declared]:
         mismatched_types[variable_name] = {"declared": var_type, "inferred": t}
+        if _declared == 'datetime' and type_info.get('looks_like_years'):
+            mismatched_types[variable_name]["note"] = (
+                "every value is a whole number between 1800 and 2100: a year, profiled as a number")
+    if t == 'date':
+        _dinfo = type_info.get('dates') or {}
+        if _dinfo.get('ambiguous'):
+            mismatched_types[variable_name + "-date-order"] = (
+                "No date in %s has a day above 12, so day-first and month-first cannot be told apart; "
+                "the dates were read day first (dd/mm/yyyy)." % variable_name)
+        elif _dinfo.get('order') == 'mixed':
+            mismatched_types[variable_name + "-date-order"] = (
+                "%s mixes day-first and month-first dates; dates that fit both were read the way most "
+                "dates in the column are written." % variable_name)
 
     completeness, _valid_values = classify_series(data[variable_name], missing_codes, t)
 
@@ -3150,50 +2985,7 @@ import zipfile
 import tempfile
 import os
 
-# Helper function to load data from CSV, SPSS, or zipped files
-def load_data(file_path):
-    # Try CSV first
-    try:
-        return pd.read_csv(file_path, na_values=[''], keep_default_na=False)
-    except Exception as csv_error:
-        # Try SPSS
-        try:
-            return pd.read_spss(file_path)
-        except Exception as spss_error:
-            # Try as zip file
-            try:
-                with tempfile.TemporaryDirectory() as tmpdir:
-                    with zipfile.ZipFile(file_path, 'r') as zip_ref:
-                        zip_ref.extractall(tmpdir)
-                    
-                    # Find all CSV and SPSS files in the extracted directory
-                    data_files = []
-                    for root, dirs, files in os.walk(tmpdir):
-                        for file in files:
-                            if file.endswith(('.csv', '.sav', '.CSV', '.SAV')):
-                                data_files.append(os.path.join(root, file))
-                    
-                    if not data_files:
-                        raise ValueError("No CSV or SPSS files found in the zip archive")
-                    
-                    # Read and concatenate all files
-                    dfs = []
-                    for data_file in data_files:
-                        try:
-                            if data_file.lower().endswith('.csv'):
-                                dfs.append(pd.read_csv(data_file, na_values=[''], keep_default_na=False))
-                            else:
-                                dfs.append(pd.read_spss(data_file))
-                        except Exception as e:
-                            print(f"Warning: Could not read {data_file}: {e}")
-                    
-                    if not dfs:
-                        raise ValueError("Could not read any files from the zip archive")
-                    
-                    # Concatenate all dataframes
-                    return pd.concat(dfs, ignore_index=True)
-            except Exception as zip_error:
-                raise ValueError(f"Could not read file as CSV, SPSS, or ZIP. CSV error: {csv_error}, SPSS error: {spss_error}, ZIP error: {zip_error}")
+{shared_helpers}
 
 # Configuration
 SAMPLE_SIZE = 500  # Number of rows to output
@@ -3240,8 +3032,11 @@ if patient_id_var:
     PII_COLUMNS.append(patient_id_var)
     print(f"Added {patient_id_var} to PII columns to be removed")
 
-# Read the input data using helper function
-df = load_data("/input/{cohort_id}")
+# Read the input data as text: every value is shuffled and written out exactly
+# as the file holds it (SPSS: as SPSS displays it, codes rather than labels).
+df, _load_info = load_table("/input/{cohort_id}")
+for _note in _load_info['notes']:
+    print("Data loading:", _note)
 
 # Store original shape
 original_rows = len(df)
@@ -3274,6 +3069,8 @@ _name_col = next((c for c in ['VARIABLE NAME', 'VARIABLENAME', 'VAR NAME', 'VAR_
 _type_col = next((c for c in ['VAR TYPE', 'VARTYPE', 'VAR_TYPE', 'VARIABLE TYPE'] if c in dictionary_df.columns), None)
 _cat_col = 'CATEGORICAL' if 'CATEGORICAL' in dictionary_df.columns else None
 numeric_vars = []
+missing_codes_by_var = {}
+_miss_col = 'MISSING' if 'MISSING' in dictionary_df.columns else None
 if _name_col and _type_col:
     data_cols_lower = {c.lower().strip(): c for c in df_anonymized.columns}
     for _, row in dictionary_df.iterrows():
@@ -3284,23 +3081,44 @@ if _name_col and _type_col:
             actual = data_cols_lower.get(vname.lower())
             if actual:
                 numeric_vars.append(actual)
+                missing_codes_by_var[actual] = _parse_missing_codes(row[_miss_col]) if _miss_col else []
 else:
     print("Could not identify var name/type columns in the metadata dictionary; outlier capping skipped")
 print("Identified {} numeric variables for outlier capping".format(len(numeric_vars)))
+
+def _decimals_of(token):
+    t = str(token).strip()
+    return len(t.split('.', 1)[1]) if '.' in t and 'e' not in t.lower() else 0
+
+# Capping works on the text: blanks and declared missing codes (999, -1) are
+# left alone and kept out of the mean and SD, values inside the limits keep
+# their exact text, and a capped value is written with the column's number of
+# decimals, rounded inwards so that it stays within the limits.
 n_values_capped = 0
 n_vars_capped = 0
 for var in numeric_vars:
     try:
-        vals = pd.to_numeric(df_anonymized[var], errors='coerce')
+        raw = df_anonymized[var]
+        toks = candidate_tokens(raw, missing_codes_by_var.get(var, []))
+        vals = parse_numbers(toks).dropna()
+        if len(vals) < 2:
+            continue
         std_val = vals.std()
         if pd.isna(std_val) or std_val == 0:
             continue
         mean_val = vals.mean()
         lower_limit = mean_val - Z_THRESHOLD * std_val
         upper_limit = mean_val + Z_THRESHOLD * std_val
-        n_capped = int((vals < lower_limit).sum() + (vals > upper_limit).sum())
-        df_anonymized[var] = vals.clip(lower=lower_limit, upper=upper_limit)
+        low_idx = vals.index[vals < lower_limit]
+        high_idx = vals.index[vals > upper_limit]
+        n_capped = int(len(low_idx) + len(high_idx))
         if n_capped > 0:
+            decimals = max(_decimals_of(t) for t in toks[vals.index])
+            scale = 10 ** decimals
+            capped = raw.copy()
+            capped[low_idx] = '%.*f' % (decimals, np.ceil(lower_limit * scale) / scale)
+            capped[high_idx] = '%.*f' % (decimals, np.floor(upper_limit * scale) / scale)
+            df_anonymized[var] = capped
             n_vars_capped += 1
             n_values_capped += n_capped
             print("  {}: {} values capped to [{:.4f}, {:.4f}]".format(var, n_capped, lower_limit, upper_limit))
@@ -3312,8 +3130,8 @@ print("Outlier capping (z-score +/-{} SD): {} values capped across {} variables"
 df_shuffled = pd.DataFrame()
 
 for column in df_anonymized.columns:
-    # Get non-null values
-    non_null_mask = ~df_anonymized[column].isna()
+    # Get non-blank values
+    non_null_mask = df_anonymized[column].astype(str).str.strip() != ''
     non_null_values = df_anonymized.loc[non_null_mask, column].values
     
     if len(non_null_values) > 0:
@@ -3381,4 +3199,4 @@ summary = summary_template.format(
 with open('/output/shuffle_summary.txt', 'w') as f:
     f.write(summary)
 """
-    return raw_script.replace("{cohort_id}", cohort_id)
+    return raw_script.replace("{shared_helpers}", _SHARED_HELPERS).replace("{cohort_id}", cohort_id)

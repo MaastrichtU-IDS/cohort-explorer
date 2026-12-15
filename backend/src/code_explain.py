@@ -65,7 +65,9 @@ row per variable: name, label, type, units, categories, ...), a shuffled sample 
 `CrossStudyMappings`. A data node is usually one file (CSV, SPSS .sav, or a zip of them).
 - PYTHON COMPUTE NODES run a script (pandas, numpy, matplotlib are available, plus the helper \
 `decentriq_util.read_tabular_data`). Many scripts start with a small `load_data` helper that \
-copes with CSV, SPSS or zipped input.
+copes with CSV, SPSS or zipped input; the EDA scripts share `load_table`, which reads every \
+value as the text the file holds (SPSS values as SPSS displays them, codes rather than value \
+labels) and leaves turning text into numbers or dates to explicit steps.
 - AIRLOCK (PREVIEW) NODES contain no code. An airlock makes the output of ONE other node \
 viewable by the analysts, up to a size quota (typically 10 MB). It is the deliberately \
 controlled exit for row-level data, and its purpose is to give analysts another way to test \
