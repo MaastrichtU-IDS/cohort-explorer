@@ -22,3 +22,6 @@ frontend/.env.local
 # Mock data files (keep example)
 frontend/mock/data.json
 .coverage
+
+# CohortVarLinker runtime logs (written to the working directory)
+backend/*.log

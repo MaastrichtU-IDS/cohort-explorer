@@ -198,7 +198,7 @@ def generate_studies_kg(filepath: str) -> Graph:
                     email_uri = URIRef(administrator_person_uri + "/email_address")
                     g.add((email_uri, RDF.type, OntologyNamespaces.OBI.value.email_address,metadata_graph))
                     g.add((email_uri, OntologyNamespaces.IAO.value.is_about, administrator_person_uri,metadata_graph))
-                    g.add((email_uri, OntologyNamespaces.CMEO.value.has_value, Literal(administrator, datatype=XSD.string),metadata_graph))
+                    g.add((email_uri, OntologyNamespaces.CMEO.value.has_value, Literal(administrator_email, datatype=XSD.string),metadata_graph))
                     
         if pd.notna(row["number of participants"]):  #number of participants
             try:
