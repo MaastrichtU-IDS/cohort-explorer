@@ -44,7 +44,38 @@ export interface Issue {
   has_chart?: boolean;
   // A dictionary syntax issue: the upload validation would reject the dictionary.
   blocks_upload?: boolean;
+  // An admin's judgment of the issue, kept against its key (see the backend).
+  key?: string;
+  judgment?: Judgment | null;
+  judged_by?: string | null;
+  judged_at?: string | null;
 }
+
+export type Judgment = 'addressed' | 'later' | 'not_an_issue';
+// The judgments in the order of their buttons, and "not judged" for the filter.
+export const JUDGMENT_ORDER: Judgment[] = ['addressed', 'later', 'not_an_issue'];
+export const JUDGMENT_LABEL: Record<Judgment, string> = {
+  addressed: 'Addressed',
+  later: 'Consider again later',
+  not_an_issue: 'Not an issue',
+};
+// A colour per judgment: done, pending, dismissed.
+const JUDGMENT_ACTIVE: Record<Judgment, string> = {
+  addressed: 'btn-success',
+  later: 'btn-warning',
+  not_an_issue: 'btn-neutral',
+};
+const JUDGMENT_DOT: Record<Judgment | 'none', string> = {
+  addressed: 'bg-success',
+  later: 'bg-warning',
+  not_an_issue: 'bg-neutral',
+  none: 'bg-base-content/25',
+};
+type JudgmentFilterKey = Judgment | 'none';
+const JUDGMENT_FILTERS: {key: JudgmentFilterKey; label: string}[] = [
+  {key: 'none', label: 'Not judged'},
+  ...JUDGMENT_ORDER.map(j => ({key: j as JudgmentFilterKey, label: JUDGMENT_LABEL[j]})),
+];
 
 export interface IssueType {
   key: string;
@@ -76,8 +107,9 @@ export const typeShade = (index: number): React.CSSProperties => {
 
 export type TagState = 'found' | 'clean' | 'unchecked';
 
-// One issue type: its count, a checkbox when there is something to show or
-// hide, and on hover or focus a card with the definition and an example.
+// One issue type as a filter chip: pressed (filled) when its issues are listed,
+// outlined when they are hidden. Types with nothing found cannot be pressed.
+// On hover or focus, a card with the definition and an example.
 export const TypeTag = ({type, index, state, count, note, shown, onToggle, quiet = false}: {
   type: IssueType;
   index: number;
@@ -86,33 +118,31 @@ export const TypeTag = ({type, index, state, count, note, shown, onToggle, quiet
   note: string;
   shown: boolean;
   onToggle: () => void;
-  // Smaller and fainter, for the explore page's tab.
+  // Smaller, for the explore page's tab.
   quiet?: boolean;
 }) => {
   const [hover, setHover] = useState(false);
   const found = state === 'found';
-  const style: React.CSSProperties = found ? {...typeShade(index), ...(quiet ? {backgroundColor: 'transparent'} : {})} : {};
   const look = found
-    ? `cursor-pointer ${shown ? '' : 'opacity-50'}`
+    ? (shown ? 'cursor-pointer font-medium' : 'cursor-pointer border-dashed border-base-content/35 text-base-content/55 bg-transparent')
     : state === 'clean'
       ? 'cursor-default bg-base-200 border-base-300 text-base-content/50'
       : 'cursor-default border-dashed border-base-content/30 text-base-content/45';
   return (
     <div className="relative" onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)}>
-      <label
-        tabIndex={found ? undefined : 0}
+      <button
+        type="button"
+        aria-pressed={found ? shown : undefined}
         aria-disabled={!found}
+        onClick={() => { if (found) onToggle(); }}
         onFocus={() => setHover(true)}
         onBlur={() => setHover(false)}
-        style={style}
-        className={`flex items-center rounded-full border transition-opacity ${quiet ? 'gap-1.5 px-2 py-0.5 text-xs' : 'gap-2 px-3 py-1 text-sm'} ${look}`}
+        style={found && shown ? typeShade(index) : {}}
+        className={`flex items-center rounded-full border transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 ${quiet ? 'gap-1.5 px-2 py-0.5 text-xs' : 'gap-2 px-3 py-1 text-sm'} ${look}`}
       >
-        <input type="checkbox" className="checkbox checkbox-xs" checked={found && shown} disabled={!found}
-               onChange={() => { if (found) onToggle(); }}
-               onFocus={() => setHover(true)} onBlur={() => setHover(false)} />
         <span>{typeLabel(type)}</span>
-        <span className={`font-mono text-xs ${found ? 'font-semibold' : ''}`}>{state === 'unchecked' ? '—' : count}</span>
-      </label>
+        <span className={`text-xs tabular-nums ${found ? 'font-semibold' : ''}`}>{state === 'unchecked' ? '–' : count}</span>
+      </button>
       {hover && (
         <div role="tooltip"
              className="absolute z-40 left-1/2 -translate-x-1/2 top-full mt-2 w-80 max-w-[85vw] rounded-lg border border-base-300 bg-base-100 p-3 shadow-lg text-left text-xs font-normal text-base-content">
@@ -125,7 +155,7 @@ export const TypeTag = ({type, index, state, count, note, shown, onToggle, quiet
             </div>
           )}
           <div className="text-base-content/70">
-            {state === 'found' && `${count} found${note ? ` (${note})` : ''}.`}
+            {state === 'found' && `${count} found${note ? ` (${note})` : ''}. ${shown ? 'Click to hide them from the list.' : 'Click to list them.'}`}
             {state === 'clean' && `None found${note ? ` (${note})` : ''}.`}
             {state === 'unchecked' && `Not checked yet: ${note || 'no data to check against'}.`}
           </div>
@@ -186,6 +216,8 @@ export interface Payload {
   // and which types.
   sharing?: Record<string, {enabled?: boolean; types?: string[]; updated_at?: string; updated_by?: string;
                             not_for_owners_confirmed?: boolean}>;
+  // The judgments an admin can give an issue (key → label).
+  judgments?: Record<string, string>;
   sources: {
     syntax: {checked_at?: string | null};
     concepts: {cohorts: Record<string, {checked_at?: string | null; stale?: boolean; status?: string}>; job: ConceptJob};
@@ -193,22 +225,6 @@ export interface Payload {
     last_full_check?: FullCheck | null;
   };
 }
-
-// Three levels for every issue: the suspicion level for data values, a level
-// per type for the rest (set in the backend).
-export const LEVEL_BADGE: Record<string, string> = {
-  high: 'badge-error',
-  moderate: 'badge-warning',
-  low: 'badge-ghost',
-};
-
-export const LEVEL_TITLE: Record<string, string> = {
-  high: 'Plainly wrong, or stands in the way of using the data',
-  moderate: 'Worth checking against the source data or the dictionary',
-  low: 'Usually minor, or a natural extreme',
-};
-
-export const capitalise = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
 export const num = (v?: number | null): string => {
   if (v === null || v === undefined || Number.isNaN(v)) return '';
@@ -388,9 +404,12 @@ export const DISPLAY_MODES: {key: DisplayMode; label: string}[] = [
 ];
 
 
-export function CohortIssuesView({data, cohort, quietTags = false, topRight, belowTop, picker, afterCard, defaultHiddenTypes}: {
+export function CohortIssuesView({data, cohort, quietTags = false, topRight, belowTop, picker, afterCard, defaultHiddenTypes,
+                                  canJudge = false}: {
   data: Payload;
   cohort: string;
+  // The dashboard: admins judge issues (addressed, consider again later, not an issue).
+  canJudge?: boolean;
   // Types unticked when the view opens (the dashboard: those not meant for the data owners).
   defaultHiddenTypes?: string[];
   // Smaller, fainter tags (the explore page).
@@ -411,6 +430,15 @@ export function CohortIssuesView({data, cohort, quietTags = false, topRight, bel
   const [rowOf, setRowOf] = useState<string | null>(null);
   const [openFile, setOpenFile] = useState<DataIssuesFile | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
+  // Types with nothing found (checked and clean, or not checked) are folded away.
+  const [showEmptyTypes, setShowEmptyTypes] = useState(false);
+  // The judgments listed; all of them, and the issues not judged, to begin with.
+  const [shownJudgments, setShownJudgments] = useState<Set<JudgmentFilterKey>>(
+    () => new Set(JUDGMENT_FILTERS.map(f => f.key)));
+  // Judgments given on this page since it loaded, by issue key, over the payload's.
+  const [judged, setJudged] = useState<Record<string, {judgment: Judgment | null; by?: string | null; at?: string | null}>>({});
+  const [judging, setJudging] = useState<string | null>(null);
+  const [judgeError, setJudgeError] = useState<{key: string; message: string} | null>(null);
 
   const current = data.cohort_summary?.[cohort];
 
@@ -427,6 +455,39 @@ export function CohortIssuesView({data, cohort, quietTags = false, topRight, bel
   }, [data]);
 
   const cohortIssues = useMemo(() => (data.issues || []).filter(i => i.cohort === cohort), [data, cohort]);
+
+  const judgmentOf = useCallback((i: Issue): Judgment | null => {
+    if (i.key && judged[i.key] !== undefined) return judged[i.key].judgment;
+    return i.judgment || null;
+  }, [judged]);
+
+  const judge = async (i: Issue, judgment: Judgment | null) => {
+    if (!i.key) return;
+    const key = i.key;
+    const previous = judged[key];
+    setJudged(prev => ({...prev, [key]: {judgment, by: null, at: null}}));
+    setJudging(key);
+    setJudgeError(null);
+    try {
+      const r = await fetch(`${apiUrl}/api/data-quality/judgments`, {
+        method: 'PUT', credentials: 'include',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({cohort: i.cohort, key, judgment, type: i.type, variable: i.variable || null}),
+      });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `HTTP ${r.status}`);
+      const d = await r.json();
+      setJudged(prev => ({...prev, [key]: {judgment: d.judgment || null, by: d.judged_by, at: d.judged_at}}));
+    } catch (e: any) {
+      setJudged(prev => {
+        const next = {...prev};
+        if (previous === undefined) delete next[key]; else next[key] = previous;
+        return next;
+      });
+      setJudgeError({key, message: e?.message || 'Could not save the judgment'});
+    } finally {
+      setJudging(null);
+    }
+  };
 
   const typeCounts = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -466,7 +527,9 @@ export function CohortIssuesView({data, cohort, quietTags = false, topRight, bel
     return {run, found, notRun: regular.length - run};
   }, [data, tagInfo]);
 
-  const visible = useMemo(() => {
+  // Filtered by type and search, before the judgment filter: what the judgment
+  // chips count.
+  const beforeJudgment = useMemo(() => {
     let items = cohortIssues.filter(i => !hiddenTypes.has(i.type));
     const q = query.trim().toLowerCase();
     if (q) {
@@ -480,8 +543,21 @@ export function CohortIssuesView({data, cohort, quietTags = false, topRight, bel
     return items;
   }, [cohortIssues, hiddenTypes, query]);
 
+  const judgmentCounts = useMemo(() => {
+    const counts: Record<JudgmentFilterKey, number> = {none: 0, addressed: 0, later: 0, not_an_issue: 0};
+    for (const i of beforeJudgment) counts[judgmentOf(i) || 'none'] += 1;
+    return counts;
+  }, [beforeJudgment, judgmentOf]);
+
+  const visible = useMemo(
+    () => beforeJudgment.filter(i => shownJudgments.has(judgmentOf(i) || 'none')),
+    [beforeJudgment, shownJudgments, judgmentOf]);
+
+  // The judgment filter is offered where judgments can be given or some were.
+  const anyJudged = canJudge || cohortIssues.some(i => judgmentOf(i));
+
   // Group by issue type: the most frequent first, then in specification order;
-  // within a type the highest level first, then by variable.
+  // within a type by variable.
   const byType = useMemo(() => {
     const groups = new Map<string, Issue[]>();
     for (const i of visible) {
@@ -492,13 +568,12 @@ export function CohortIssuesView({data, cohort, quietTags = false, topRight, bel
       .sort((a, b) => b[1].length - a[1].length || (typeOrder[a[0]] ?? 0) - (typeOrder[b[0]] ?? 0))
       .map(([type, items]) => ({
         type,
-        items: [...items].sort((x, y) => (x.level_rank ?? 9) - (y.level_rank ?? 9)
-          || (x.variable || '').toLowerCase().localeCompare((y.variable || '').toLowerCase())),
+        items: [...items].sort((x, y) => (x.variable || '').toLowerCase().localeCompare((y.variable || '').toLowerCase())),
       }));
   }, [visible, typeOrder]);
 
-  // Group by variable: the variables with the most serious issues first, then
-  // the most issues; issues that name no variable come last, as one group.
+  // Group by variable: the variables with the most issues first; issues that
+  // name no variable come last, as one group.
   const byVariable = useMemo(() => {
     const groups = new Map<string, Issue[]>();
     for (const i of visible) {
@@ -509,11 +584,9 @@ export function CohortIssuesView({data, cohort, quietTags = false, topRight, bel
     return [...groups.entries()]
       .map(([key, items]) => ({
         key,
-        items: [...items].sort((x, y) => (x.level_rank ?? 9) - (y.level_rank ?? 9)
-          || (typeOrder[x.type] ?? 0) - (typeOrder[y.type] ?? 0)),
+        items: [...items].sort((x, y) => (typeOrder[x.type] ?? 0) - (typeOrder[y.type] ?? 0)),
       }))
       .sort((a, b) => (a.key === '' ? 1 : 0) - (b.key === '' ? 1 : 0)
-        || Math.min(...a.items.map(i => i.level_rank ?? 9)) - Math.min(...b.items.map(i => i.level_rank ?? 9))
         || b.items.length - a.items.length || a.key.localeCompare(b.key));
   }, [visible, typeOrder]);
 
@@ -523,12 +596,28 @@ export function CohortIssuesView({data, cohort, quietTags = false, topRight, bel
     return next;
   });
 
+  // Show or hide the found types of one group, of every group, or of every group
+  // but one ("only this group").
   const setCategoryShown = (category: string, shown: boolean) => setHiddenTypes(prev => {
     const next = new Set(prev);
     for (const t of data.types || []) {
       if (t.category !== category || !typeCounts[t.key]) continue;
       if (shown) next.delete(t.key); else next.add(t.key);
     }
+    return next;
+  });
+  const setAllShown = (shown: boolean) =>
+    setHiddenTypes(shown ? new Set() : new Set((data.types || []).filter(t => typeCounts[t.key]).map(t => t.key)));
+  const showOnlyCategory = (category: string) =>
+    setHiddenTypes(new Set((data.types || []).filter(t => t.category !== category && typeCounts[t.key]).map(t => t.key)));
+
+  const emptyTypeCount = useMemo(
+    () => (data.types || []).filter(t => !t.occasional && tagInfo[t.key]?.state !== 'found').length,
+    [data, tagInfo]);
+
+  const toggleJudgmentShown = (key: JudgmentFilterKey) => setShownJudgments(prev => {
+    const next = new Set(prev);
+    if (next.has(key)) next.delete(key); else next.add(key);
     return next;
   });
 
@@ -550,11 +639,14 @@ export function CohortIssuesView({data, cohort, quietTags = false, topRight, bel
 
   const downloadCsv = () => {
     const header = ['cohort', 'category', 'type', 'variable', 'dictionary_row', 'label', 'concept_name', 'visit',
-      'level', 'blocks_dictionary_upload', 'message'];
+      'blocks_dictionary_upload', 'message', 'judgment', 'judged_by', 'judged_at'];
     const esc = (v: any) => `"${String(v ?? '').replace(/"/g, '""')}"`;
     const lines = [header.join(',')].concat(visible.map(i => [
       i.cohort, i.category, typeLabel(typeByKey[i.type], i.type), i.variable, i.row, i.label, i.concept_name,
-      i.visit_name || i.visits, i.level, i.blocks_upload ? 'yes' : '', i.message,
+      i.visit_name || i.visits, i.blocks_upload ? 'yes' : '', i.message,
+      judgmentOf(i) ? JUDGMENT_LABEL[judgmentOf(i)!] : '',
+      i.key && judged[i.key] ? judged[i.key].by : i.judged_by,
+      i.key && judged[i.key] ? judged[i.key].at : i.judged_at,
     ].map(esc).join(',')));
     const blob = new Blob([lines.join('\n')], {type: 'text/csv'});
     const a = document.createElement('a');
@@ -574,21 +666,6 @@ export function CohortIssuesView({data, cohort, quietTags = false, topRight, bel
       </span>
     );
   };
-
-  const levelCell = (i: Issue) => (
-    <>
-      {i.level && (
-        <span className={`badge badge-sm ${LEVEL_BADGE[i.level] || 'badge-ghost'}`} title={LEVEL_TITLE[i.level]}>
-          {capitalise(i.level)}
-        </span>
-      )}
-      {i.blocks_upload && (
-        <div className="text-[11px] text-base-content/60 mt-1 whitespace-normal max-w-40">
-          Would block a new upload of the dictionary
-        </div>
-      )}
-    </>
-  );
 
   const whatCell = (i: Issue) => (
     <>
@@ -621,8 +698,47 @@ export function CohortIssuesView({data, cohort, quietTags = false, topRight, bel
           {i.stale && <span className="badge badge-warning badge-xs">dictionary changed since this was checked</span>}
         </div>
       )}
+      {i.blocks_upload && (
+        <div className="mt-1 text-[11px] text-base-content/60">Would block a new upload of the dictionary.</div>
+      )}
     </>
   );
+
+  // The admin's judgment: three buttons (the one given is filled; clicking it
+  // again clears it), or, where judging is not offered, the judgment as a label.
+  function judgmentControls(i: Issue) {
+    const current = judgmentOf(i);
+    const by = i.key && judged[i.key] ? judged[i.key].by : i.judged_by;
+    const at = i.key && judged[i.key] ? judged[i.key].at : i.judged_at;
+    if (!canJudge || !i.key) {
+      return current ? (
+        <div className="mt-2">
+          <span className="inline-flex items-center gap-1.5 text-[11px] text-base-content/70">
+            <span className={`inline-block w-2 h-2 rounded-full ${JUDGMENT_DOT[current]}`} aria-hidden="true" />
+            {JUDGMENT_LABEL[current]}
+          </span>
+        </div>
+      ) : null;
+    }
+    return (
+      <div className="mt-3 flex flex-wrap items-center gap-1.5" role="group" aria-label="Judge this issue">
+        {JUDGMENT_ORDER.map(j => {
+          const active = current === j;
+          return (
+            <button key={j} type="button" aria-pressed={active} disabled={judging === i.key}
+                    onClick={() => judge(i, active ? null : j)}
+                    title={active ? 'Click again to clear the judgment' : `Mark as "${JUDGMENT_LABEL[j]}"`}
+                    className={`btn btn-xs font-normal ${active ? JUDGMENT_ACTIVE[j] : 'btn-ghost border border-base-300'}`}>
+              {JUDGMENT_LABEL[j]}
+            </button>
+          );
+        })}
+        {judging === i.key && <span className="loading loading-spinner loading-xs" />}
+        {current && by && <span className="basis-full text-[11px] text-base-content/50">{JUDGMENT_LABEL[current]} by {by}{at ? `, ${fmtDayFirst(at)}` : ''}</span>}
+        {judgeError?.key === i.key && <span className="text-error text-[11px]">{judgeError.message}</span>}
+      </div>
+    );
+  }
 
   // A variable: name and row, its label, standard concept name, visit and
   // units, the chart button (or a note that it has none), and its dictionary row.
@@ -699,7 +815,6 @@ export function CohortIssuesView({data, cohort, quietTags = false, topRight, bel
             {topRight}
           </div>
 
-          {belowTop}
           {picker}
 
           {current && (
@@ -710,63 +825,108 @@ export function CohortIssuesView({data, cohort, quietTags = false, topRight, bel
             </div>
           )}
 
-          <div className={`flex flex-col ${quietTags ? 'gap-2' : 'gap-3'}`}>
-            <div className={`text-center text-base-content/70 ${quietTags ? 'text-xs' : 'text-sm'}`}>
-              <span className="font-semibold text-base-content">{summary.run}</span> checks run
-              {' · '}<span className="font-semibold text-base-content">{summary.found}</span> found issues
-              {' · '}<span className="font-semibold text-base-content">{summary.notRun}</span> not run yet
-              <span className="text-xs text-base-content/50"> (hover a tag for what it checks)</span>
-            </div>
-            {data.categories.map(cat => {
-              const types = tagsOf(cat.key);
-              if (!types.length) return null;
-              const foundTypes = types.filter(t => tagInfo[t.key]?.state === 'found');
-              const allShown = foundTypes.every(t => !hiddenTypes.has(t.key));
-              return (
-                <div key={cat.key} className={`flex flex-col items-center ${quietTags ? 'gap-1' : 'gap-2'}`}>
-                  <button className={`font-semibold hover:underline disabled:no-underline disabled:cursor-default ${quietTags ? 'text-xs text-base-content/70' : 'text-sm'}`}
-                          disabled={!foundTypes.length}
-                          title={`${cat.description}${foundTypes.length ? ` Click to ${allShown ? 'hide' : 'show'} all found.` : ''}`}
-                          onClick={() => setCategoryShown(cat.key, !allShown)}>
-                    {cat.label}
-                  </button>
-                  <div className={`flex flex-wrap items-center justify-center ${quietTags ? 'gap-1.5' : 'gap-2'}`}>
-                    {types.map(t => (
-                      <TypeTag key={t.key} type={t} index={typeOrder[t.key] ?? 0} quiet={quietTags}
-                               state={tagInfo[t.key].state} count={tagInfo[t.key].count} note={tagInfo[t.key].note}
-                               shown={!hiddenTypes.has(t.key)} onToggle={() => toggleType(t.key)} />
-                    ))}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+          {belowTop}
+
         </div>
       </div>
 
       {afterCard}
 
-      <div className="flex flex-wrap items-end gap-3 mb-4">
-        <div className="join">
-          {DISPLAY_MODES.map(m => (
-            <button key={m.key} onClick={() => setMode(m.key)}
-                    className={`btn btn-sm join-item ${mode === m.key ? 'btn-active btn-neutral' : ''}`}>
-              {m.label}
-            </button>
-          ))}
-        </div>
-        <label className="form-control flex-1 min-w-60">
-          <div className="relative">
-            <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 opacity-50" />
-            <input value={query} onChange={e => setQuery(e.target.value)}
-                   placeholder="Search variable, label, concept or message"
-                   className="input input-bordered input-sm w-full pl-8" />
+      {/* Filter the list: changes what this page lists, nothing else, and is not saved. */}
+      <section aria-labelledby="filter-heading" className="rounded-lg border border-base-300 bg-base-100 p-4 mb-4 flex flex-col gap-3">
+        <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+          <div>
+            <h2 id="filter-heading" className={`font-semibold ${quietTags ? 'text-sm' : 'text-base'}`}>Filter the list</h2>
+            <p className="text-xs text-base-content/60">
+              Changes only what this page lists. {summary.run} checks run, {summary.found} found issues, {summary.notRun} not run yet.
+            </p>
           </div>
-        </label>
-        <button className="btn btn-ghost btn-sm" onClick={downloadCsv} disabled={!visible.length} title="Download the list as CSV">
-          <Download size={16} />
-        </button>
-      </div>
+          <div className="flex items-center gap-3 text-sm">
+            <button className="link link-hover" onClick={() => setAllShown(true)}>Show all types</button>
+            <button className="link link-hover" onClick={() => setAllShown(false)}>Hide all types</button>
+          </div>
+        </div>
+
+        <div className="grid gap-x-5 gap-y-3 items-start" style={{gridTemplateColumns: 'minmax(9rem, max-content) 1fr'}}>
+          {data.categories.map(cat => {
+            const types = tagsOf(cat.key).filter(t => showEmptyTypes || tagInfo[t.key]?.state === 'found');
+            if (!types.length) return null;
+            const hasFound = types.some(t => tagInfo[t.key]?.state === 'found');
+            return (
+              <React.Fragment key={cat.key}>
+                <div className="pt-1">
+                  <div className={`font-semibold ${quietTags ? 'text-xs' : 'text-sm'}`} title={cat.description}>{cat.label}</div>
+                  {hasFound && (
+                    <div className="flex gap-2 text-xs text-base-content/70">
+                      <button className="link link-hover" onClick={() => setCategoryShown(cat.key, true)}>all</button>
+                      <button className="link link-hover" onClick={() => setCategoryShown(cat.key, false)}>none</button>
+                      <button className="link link-hover" onClick={() => showOnlyCategory(cat.key)}
+                              title={`List only the ${cat.label} issues`}>only this</button>
+                    </div>
+                  )}
+                </div>
+                <div className={`flex flex-wrap items-center ${quietTags ? 'gap-1.5' : 'gap-2'}`}>
+                  {types.map(t => (
+                    <TypeTag key={t.key} type={t} index={typeOrder[t.key] ?? 0} quiet={quietTags}
+                             state={tagInfo[t.key].state} count={tagInfo[t.key].count} note={tagInfo[t.key].note}
+                             shown={!hiddenTypes.has(t.key)} onToggle={() => toggleType(t.key)} />
+                  ))}
+                </div>
+              </React.Fragment>
+            );
+          })}
+        </div>
+        {emptyTypeCount > 0 && (
+          <button className="link link-hover text-xs text-base-content/70 self-start" aria-expanded={showEmptyTypes}
+                  onClick={() => setShowEmptyTypes(v => !v)}>
+            {showEmptyTypes ? 'Hide' : 'Show'} the {emptyTypeCount} issue {emptyTypeCount === 1 ? 'type' : 'types'} not found in {cohort}
+          </button>
+        )}
+
+        {anyJudged && (
+          <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-base-300">
+            <span className={`font-semibold mr-1 ${quietTags ? 'text-xs' : 'text-sm'}`}>Judgment</span>
+            {JUDGMENT_FILTERS.map(f => {
+              const on = shownJudgments.has(f.key);
+              return (
+                <button key={f.key} type="button" aria-pressed={on} onClick={() => toggleJudgmentShown(f.key)}
+                        className={`flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 ${on ? 'border-base-content/40 bg-base-200 font-medium' : 'border-dashed border-base-content/30 text-base-content/55'}`}>
+                  <span className={`inline-block w-2 h-2 rounded-full ${JUDGMENT_DOT[f.key]}`} aria-hidden="true" />
+                  {f.label}
+                  <span className="tabular-nums font-semibold">{judgmentCounts[f.key]}</span>
+                </button>
+              );
+            })}
+            {shownJudgments.size < JUDGMENT_FILTERS.length && (
+              <button className="link link-hover text-xs ml-1"
+                      onClick={() => setShownJudgments(new Set(JUDGMENT_FILTERS.map(f => f.key)))}>show all</button>
+            )}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-end gap-3 pt-3 border-t border-base-300">
+          <div className="join">
+            {DISPLAY_MODES.map(m => (
+              <button key={m.key} onClick={() => setMode(m.key)}
+                      className={`btn btn-sm join-item ${mode === m.key ? 'btn-active btn-neutral' : ''}`}>
+                {m.label}
+              </button>
+            ))}
+          </div>
+          <label className="form-control flex-1 min-w-60">
+            <div className="relative">
+              <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 opacity-50" />
+              <input value={query} onChange={e => setQuery(e.target.value)}
+                     placeholder="Search variable, label, concept or message"
+                     aria-label="Search the issues"
+                     className="input input-bordered input-sm w-full pl-8" />
+            </div>
+          </label>
+          <button className="btn btn-ghost btn-sm" onClick={downloadCsv} disabled={!visible.length} title="Download the list as CSV">
+            <Download size={16} />
+          </button>
+        </div>
+      </section>
 
       <p className="text-xs text-base-content/60 mb-2">
         Showing {visible.length} of {cohortIssues.length} issues for {cohort}.
@@ -787,7 +947,7 @@ export function CohortIssuesView({data, cohort, quietTags = false, topRight, bel
                 return (
                   <React.Fragment key={g.type}>
                     <tr className="bg-base-200 border-t-2 border-base-300">
-                      <td colSpan={3} className="py-3">
+                      <td colSpan={2} className="py-3">
                         <div className="flex flex-wrap items-center gap-3">
                           <span className="badge badge-lg border text-base font-semibold px-3 py-3 whitespace-nowrap"
                                 style={typeShade(typeOrder[g.type] ?? 0)} title={typeByKey[g.type]?.description}>
@@ -802,9 +962,8 @@ export function CohortIssuesView({data, cohort, quietTags = false, topRight, bel
                     </tr>
                     {g.items.map((i, idx) => (
                       <tr key={`${g.type}/${i.variable || ''}/${i.row || ''}/${idx}`}>
-                        <td className="align-top pl-10 min-w-80">{variableCell(i, true, false)}</td>
+                        <td className="align-top pl-10 min-w-80">{variableCell(i, true, false)}{judgmentControls(i)}</td>
                         <td className="align-top text-xs max-w-2xl">{whatCell(i)}</td>
-                        <td className="align-top whitespace-nowrap">{levelCell(i)}</td>
                       </tr>
                     ))}
                   </React.Fragment>
@@ -820,7 +979,7 @@ export function CohortIssuesView({data, cohort, quietTags = false, topRight, bel
               {byVariable.map(g => (
                 <React.Fragment key={g.key || '(none)'}>
                   <tr className="bg-base-200">
-                    <td colSpan={3} className="py-2">
+                    <td colSpan={2} className="py-2">
                       {g.key ? (
                         <div className="flex flex-wrap items-start gap-4">
                           <div className="flex-1 min-w-64">{variableCell(g.items[0], false)}</div>
@@ -840,9 +999,9 @@ export function CohortIssuesView({data, cohort, quietTags = false, topRight, bel
                       <td className="align-top pl-10 whitespace-nowrap">
                         {typeBadge(i.type)}
                         {i.row && <div className="text-xs text-base-content/50 mt-1">row {i.row}</div>}
+                        {judgmentControls(i)}
                       </td>
                       <td className="align-top text-xs max-w-2xl">{whatCell(i)}</td>
-                      <td className="align-top whitespace-nowrap">{levelCell(i)}</td>
                     </tr>
                   ))}
                 </React.Fragment>
@@ -858,16 +1017,14 @@ export function CohortIssuesView({data, cohort, quietTags = false, topRight, bel
                 <th>Issue</th>
                 <th>Variable</th>
                 <th>What is wrong</th>
-                <th>Level</th>
               </tr>
             </thead>
             <tbody>
               {visible.map((i, idx) => (
                 <tr key={`${i.type}/${i.variable || ''}/${i.row || ''}/${idx}`}>
-                  <td className="whitespace-nowrap align-top">{typeBadge(i.type)}</td>
+                  <td className="whitespace-nowrap align-top">{typeBadge(i.type)}{judgmentControls(i)}</td>
                   <td className="min-w-80 align-top">{variableCell(i)}</td>
                   <td className="max-w-2xl align-top text-xs">{whatCell(i)}</td>
-                  <td className="whitespace-nowrap align-top">{levelCell(i)}</td>
                 </tr>
               ))}
             </tbody>

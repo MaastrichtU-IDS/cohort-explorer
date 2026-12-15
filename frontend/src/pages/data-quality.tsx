@@ -22,9 +22,10 @@ type Sharing = {enabled: boolean; types: string[]; updated_at?: string; updated_
 // Shared by default: every type meant for the data owners.
 const defaultSharedTypes = (data: Payload): string[] => data.types.filter(t => !t.not_for_owners).map(t => t.key);
 
-// Whether a cohort's issues show on its explore-page card (to the platform's
-// admins and the cohort's owners), and which issue types. Saved at each change.
-const SharingControl = ({cohort, data, sharing, onChange}: {
+// The explore page's data quality tab for one cohort, a saved setting, kept
+// apart from the list's filters: a strip that says whether the tab is shown and
+// with how many issue types, and a dialog to choose the types. Saved at each change.
+const ExplorePageSetting = ({cohort, data, sharing, onChange}: {
   cohort: string;
   data: Payload;
   sharing: Sharing;
@@ -32,67 +33,22 @@ const SharingControl = ({cohort, data, sharing, onChange}: {
 }) => {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  const save = async (patch: Partial<Sharing>) => {
-    setSaving(true);
-    setError(null);
-    try {
-      const r = await fetch(`${apiUrl}/api/data-quality/sharing/${encodeURIComponent(cohort)}`, {
-        method: 'PUT', credentials: 'include',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify(patch),
-      });
-      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `HTTP ${r.status}`);
-      const d = await r.json();
-      onChange({enabled: !!d.enabled, types: d.types || [], updated_at: d.updated_at, updated_by: d.updated_by,
-                not_for_owners_confirmed: !!d.not_for_owners_confirmed});
-    } catch (e: any) {
-      setError(e?.message || 'Could not save');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  return (
-    <label className="flex items-center gap-2 cursor-pointer text-sm" title="Shows a data quality tab on this cohort's card on the explore page, to the platform admins and this cohort's owners">
-      <input type="checkbox" className="checkbox checkbox-sm" checked={sharing.enabled} disabled={saving}
-             onChange={e => save({enabled: e.target.checked})} />
-      <span>Show on the explore page <span className="text-base-content/60">(admins and this cohort&apos;s owners)</span></span>
-      {saving && <span className="loading loading-spinner loading-xs" />}
-      {error && <span className="text-error text-xs">{error}</span>}
-    </label>
-  );
-};
-
-// The issue types shared on the explore page, by group, each with a checkbox.
-const SharedTypesPanel = ({cohort, data, sharing, onChange}: {
-  cohort: string;
-  data: Payload;
-  sharing: Sharing;
-  onChange: (next: Sharing) => void;
-}) => {
-  const [error, setError] = useState<string | null>(null);
+  const [choosing, setChoosing] = useState(false);
   // A selection waiting for the admin to confirm sharing types not meant for the data owners.
   const [pending, setPending] = useState<string[] | null>(null);
   const selected = new Set(sharing.types);
   const notForOwners = new Set(data.types.filter(t => t.not_for_owners).map(t => t.key));
 
-  // Asked once per cohort: again only after these types (or the whole tab) were hidden.
-  const request = (types: string[]) => {
-    const adds = types.some(k => notForOwners.has(k) && !selected.has(k));
-    if (adds && !sharing.not_for_owners_confirmed) setPending(types);
-    else save(types, false);
-  };
-
-  const save = async (types: string[], confirmed: boolean) => {
+  const save = async (patch: Record<string, unknown>, optimistic?: Partial<Sharing>) => {
+    setSaving(true);
     setError(null);
     const previous = sharing;
-    onChange({...sharing, types});
+    if (optimistic) onChange({...sharing, ...optimistic});
     try {
       const r = await fetch(`${apiUrl}/api/data-quality/sharing/${encodeURIComponent(cohort)}`, {
         method: 'PUT', credentials: 'include',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify(confirmed ? {types, confirm_not_for_owners: true} : {types}),
+        body: JSON.stringify(patch),
       });
       if (!r.ok) {
         const detail = (await r.json().catch(() => ({}))).detail;
@@ -104,58 +60,111 @@ const SharedTypesPanel = ({cohort, data, sharing, onChange}: {
     } catch (e: any) {
       onChange(previous);
       setError(e?.message || 'Could not save');
+    } finally {
+      setSaving(false);
     }
   };
 
+  // Asked once per cohort: again only after these types (or the whole tab) were hidden.
+  const requestTypes = (types: string[]) => {
+    const adds = types.some(k => notForOwners.has(k) && !selected.has(k));
+    if (adds && !sharing.not_for_owners_confirmed) setPending(types);
+    else save({types}, {types});
+  };
+  const ordered = (keys: Set<string>) => data.types.filter(t => keys.has(t.key)).map(t => t.key);
   const toggle = (key: string) => {
     const next = new Set(selected);
     if (next.has(key)) next.delete(key); else next.add(key);
-    request(data.types.filter(t => next.has(t.key)).map(t => t.key));
+    requestTypes(ordered(next));
   };
-
-  const setGroup = (category: string, on: boolean) => {
+  const setGroup = (category: string | null, on: boolean) => {
     const next = new Set(selected);
-    for (const t of data.types) if (t.category === category) { if (on) next.add(t.key); else next.delete(t.key); }
-    request(data.types.filter(t => next.has(t.key)).map(t => t.key));
+    for (const t of data.types) if (category === null || t.category === category) { if (on) next.add(t.key); else next.delete(t.key); }
+    requestTypes(ordered(next));
   };
 
+  const shownTo = `the platform admins and ${cohort}'s owners`;
   return (
-    <div className="rounded-lg border border-base-300 bg-base-100 p-4">
-      <div className="flex flex-wrap items-baseline justify-between gap-2 mb-3">
-        <div className="text-sm font-semibold">Issue types shown on the explore page</div>
-        <div className="text-xs text-base-content/60">
-          {selected.size} of {data.types.length} types · saved as you change them
-          {sharing.updated_at && ` · last changed ${fmtDayFirst(sharing.updated_at)}${sharing.updated_by ? ` by ${sharing.updated_by}` : ''}`}
-          {error && <span className="text-error ml-2">{error}</span>}
-        </div>
+    <section aria-labelledby="explore-tab-heading"
+             className="rounded-lg border border-red-200 bg-red-50/70 text-red-950 dark:bg-red-950/20 dark:text-red-100 dark:border-red-900 px-4 py-3 flex flex-wrap items-center gap-x-5 gap-y-2">
+      <span className="text-red-700 dark:text-red-300" aria-hidden="true">{sharing.enabled ? <Eye size={20} /> : <EyeOff size={20} />}</span>
+      <div className="flex-1 min-w-[16rem]">
+        <h2 id="explore-tab-heading" className="text-sm font-semibold">Explore page tab</h2>
+        <p className="text-xs opacity-80">
+          {sharing.enabled
+            ? <>Shown to {shownTo}, with {selected.size} of {data.types.length} issue types. Saved as you change it.</>
+            : <>Hidden. Show it to give {shownTo} a data quality tab on the cohort&apos;s card.</>}
+          {sharing.updated_at && <> Last changed {fmtDayFirst(sharing.updated_at)}{sharing.updated_by ? ` by ${sharing.updated_by}` : ''}.</>}
+        </p>
+        {error && <p className="text-error text-xs">{error}</p>}
       </div>
-      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
-        {data.categories.map(cat => {
-          const types = data.types.filter(t => t.category === cat.key);
-          return (
-            <div key={cat.key}>
-              <div className="flex items-baseline gap-2 mb-1">
-                <span className="text-sm font-semibold">{cat.label}</span>
-                <button className="link link-hover text-xs" onClick={() => setGroup(cat.key, true)}>all</button>
-                <button className="link link-hover text-xs" onClick={() => setGroup(cat.key, false)}>none</button>
-              </div>
-              <div className="flex flex-col gap-0.5">
-                {types.map(t => (
-                  <label key={t.key} className="flex items-center gap-2 text-xs cursor-pointer" title={t.description}>
-                    <input type="checkbox" className="checkbox checkbox-xs" checked={selected.has(t.key)}
-                           onChange={() => toggle(t.key)} />
-                    <span>{typeLabel(t)}</span>
-                    {t.not_for_owners && <span className="text-base-content/50">(not for data owners)</span>}
-                  </label>
-                ))}
+      {sharing.enabled && (
+        <button className="btn btn-sm btn-outline border-red-300 text-red-900 hover:bg-red-100 hover:border-red-400 dark:text-red-100 dark:border-red-800"
+                onClick={() => setChoosing(true)}>
+          Choose issue types
+        </button>
+      )}
+      <label className="flex items-center gap-2 text-sm cursor-pointer">
+        <input type="checkbox" className="toggle toggle-sm toggle-error" checked={sharing.enabled} disabled={saving}
+               onChange={e => save({enabled: e.target.checked})} aria-describedby="explore-tab-heading" />
+        <span className="w-12">{sharing.enabled ? 'Shown' : 'Hidden'}</span>
+        {saving && <span className="loading loading-spinner loading-xs" />}
+      </label>
+
+      {choosing && (
+        <div className="modal modal-open" role="dialog" aria-modal="true" aria-labelledby="explore-types-heading"
+             onKeyDown={e => { if (e.key === 'Escape') setChoosing(false); }}>
+          <div className="modal-box max-w-5xl text-base-content">
+            <div className="flex flex-wrap items-baseline justify-between gap-2 mb-1">
+              <h3 id="explore-types-heading" className="font-bold text-lg">Issue types on {cohort}&apos;s explore page tab</h3>
+              <div className="flex gap-3 text-sm">
+                <button className="link link-hover" onClick={() => setGroup(null, true)}>Select all</button>
+                <button className="link link-hover" onClick={() => setGroup(null, false)}>Select none</button>
               </div>
             </div>
-          );
-        })}
-      </div>
+            <p className="text-sm text-base-content/70 mb-4">
+              {shownTo[0].toUpperCase() + shownTo.slice(1)} see these {selected.size} of {data.types.length} types.
+              Saved as you change them. This does not filter the list on this page.
+              {error && <span className="text-error ml-2">{error}</span>}
+            </p>
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-5">
+              {data.categories.map(cat => {
+                const types = data.types.filter(t => t.category === cat.key);
+                if (!types.length) return null;
+                return (
+                  <fieldset key={cat.key}>
+                    <legend className="flex items-baseline gap-2 mb-1">
+                      <span className="text-sm font-semibold">{cat.label}</span>
+                      <button className="link link-hover text-xs" onClick={() => setGroup(cat.key, true)}>all</button>
+                      <button className="link link-hover text-xs" onClick={() => setGroup(cat.key, false)}>none</button>
+                    </legend>
+                    <div className="flex flex-col gap-1">
+                      {types.map(t => (
+                        <label key={t.key} className="flex items-start gap-2 text-xs cursor-pointer" title={t.description}>
+                          <input type="checkbox" className="checkbox checkbox-xs mt-0.5" checked={selected.has(t.key)}
+                                 onChange={() => toggle(t.key)} />
+                          <span>
+                            {typeLabel(t)}
+                            {t.not_for_owners && <span className="text-base-content/50"> (not for data owners)</span>}
+                          </span>
+                        </label>
+                      ))}
+                    </div>
+                  </fieldset>
+                );
+              })}
+            </div>
+            <div className="modal-action">
+              <button className="btn" onClick={() => setChoosing(false)} autoFocus>Done</button>
+            </div>
+          </div>
+          <div className="modal-backdrop" onClick={() => setChoosing(false)} />
+        </div>
+      )}
+
       {pending && (
-        <div className="modal modal-open" role="dialog" aria-modal="true">
-          <div className="modal-box">
+        <div className="modal modal-open z-[1000]" role="dialog" aria-modal="true">
+          <div className="modal-box text-base-content">
             <h3 className="font-bold text-lg">Show these issues to the data owners?</h3>
             <p className="py-3 text-sm">
               These issues are not likely to be relevant to the data owners of {cohort}: they concern the
@@ -169,14 +178,16 @@ const SharedTypesPanel = ({cohort, data, sharing, onChange}: {
             <p className="pt-3 text-sm">Do you really want to display them on the explore page?</p>
             <div className="modal-action">
               <button className="btn" onClick={() => setPending(null)}>No, keep them hidden</button>
-              <button className="btn btn-primary" onClick={() => { const types = pending; setPending(null); save(types, true); }}>
+              <button className="btn btn-primary" onClick={() => {
+                const types = pending; setPending(null); save({types, confirm_not_for_owners: true}, {types});
+              }}>
                 Yes, show them
               </button>
             </div>
           </div>
         </div>
       )}
-    </div>
+    </section>
   );
 };
 
@@ -503,14 +514,11 @@ function DataQualityPage() {
           cohort={cohort}
           defaultHiddenTypes={data.types.filter(t => t.not_for_owners).map(t => t.key)}
           picker={picker}
-          topRight={
-            <SharingControl cohort={cohort} data={data} sharing={cohortSharing}
-                            onChange={next => setSharing(prev => ({...prev, [cohort]: next}))} />
+          canJudge
+          belowTop={
+            <ExplorePageSetting cohort={cohort} data={data} sharing={cohortSharing}
+                                onChange={next => setSharing(prev => ({...prev, [cohort]: next}))} />
           }
-          belowTop={cohortSharing.enabled ? (
-            <SharedTypesPanel cohort={cohort} data={data} sharing={cohortSharing}
-                              onChange={next => setSharing(prev => ({...prev, [cohort]: next}))} />
-          ) : null}
           afterCard={
             <div className="flex flex-wrap items-center gap-3 mb-4 text-sm">
               <span className="text-base-content/70">

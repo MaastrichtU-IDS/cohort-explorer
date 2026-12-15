@@ -168,3 +168,40 @@ def test_page_adds_only_what_its_engine_did_not_find(qc, planted, data_quality, 
     assert "row 11 '980.5'" in outlier["message"] and "(clean room, profiling of" in outlier["message"]
     names = [f["name"] for f in data_quality._data_issues_files("COH")]
     assert names[:2] == ["data_quality_report.txt", "data_quality_issues.csv"]
+
+
+# ---------------------------------------------------------------------------
+# Admins' judgments of issues
+# ---------------------------------------------------------------------------
+
+def test_issue_key_survives_new_counts_and_profiling_dates(data_quality):
+    base = {"cohort": "COH", "type": "completeness.high_missingness", "variable": "BMI", "row": None}
+    a = data_quality.issue_key({**base, "message": "12.0% of the 1212 rows are empty (145) (profiling of 12.12.2026)"})
+    b = data_quality.issue_key({**base, "variable": "bmi",
+                                "message": "13.5% of the 1300 rows are empty (176) (profiling of 03.02.2027)"})
+    c = data_quality.issue_key({**base, "message": "The dictionary declares COUNT 28; the data has 29 non-missing values"})
+    d = data_quality.issue_key({**base, "message": "The dictionary declares NA 2; the data has 1 missing values"})
+    assert a == b
+    assert len({a, c, d}) == 3
+
+
+def test_judging_an_issue(data_quality, monkeypatch):
+    monkeypatch.setattr(data_quality, "_require_admin", lambda user: None)
+    monkeypatch.setattr(data_quality, "_known_cohort", lambda c: c)
+    issue = {"cohort": "COH", "type": "values.extreme_outlier", "variable": "weight", "row": None,
+             "message": "1 value(s) (980.5) lie far out (clean room, profiling of 15.12.2026)"}
+    key = data_quality.issue_key(issue)
+    user = {"email": "admin@example.org"}
+
+    saved = data_quality.set_judgment({"cohort": "COH", "key": key, "judgment": "later"}, user)
+    assert saved["judgment"] == "later" and saved["judged_by"] == "admin@example.org"
+    [shown] = data_quality._with_judgments([issue])
+    assert (shown["key"], shown["judgment"]) == (key, "later")
+    assert "judgment" not in issue   # the stored payload's issue is never changed
+
+    data_quality.set_judgment({"cohort": "COH", "key": key, "judgment": None}, user)
+    assert data_quality._with_judgments([issue])[0]["judgment"] is None
+
+    for bad in ({"cohort": "COH", "key": key, "judgment": "maybe"}, {"cohort": "COH", "key": "../x", "judgment": "later"}):
+        with pytest.raises(data_quality.HTTPException):
+            data_quality.set_judgment(bad, user)

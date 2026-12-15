@@ -28,6 +28,7 @@ Endpoints (admin):
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -1202,6 +1203,8 @@ def get_data_quality_issues(user: Any = Depends(get_current_user)) -> dict[str, 
     _require_admin(user)
     payload = _stored_payload_or_202()
     payload["sharing"] = {c: _sharing_view(e) for c, e in _load_sharing().items()}
+    payload["issues"] = _with_judgments(payload["issues"])
+    payload["judgments"] = JUDGMENTS
     return payload
 
 
@@ -1729,6 +1732,79 @@ def set_sharing_all(body: dict[str, Any], user: Any = Depends(get_current_user))
     return {"sharing": {c: _sharing_view(e) for c, e in _load_sharing().items()}}
 
 
+# ---------------------------------------------------------------------------
+# Admins' judgments of single issues
+# ---------------------------------------------------------------------------
+# An admin can mark an issue as addressed, to be considered again later, or not
+# an issue. A judgment is kept against a fingerprint of the issue (cohort, type,
+# variable, dictionary row and the wording of its message with numbers and the
+# profiling date set aside), so it stays with the issue when the checks run
+# again and only the counts in its message change.
+
+JUDGMENTS: dict[str, str] = {
+    "addressed": "Addressed",
+    "later": "Consider again later",
+    "not_an_issue": "Not an issue",
+}
+_judgments_lock = threading.Lock()
+_FINGERPRINT_DATE = re.compile(r"\s*\((?:clean room, )?profiling of [^)]*\)")
+_FINGERPRINT_NUMBER = re.compile(r"[-+]?\d+(?:[.,]\d+)*%?")
+
+
+def _judgments_path() -> str:
+    return os.path.join(settings.data_folder, "data_quality", "judgments.json")
+
+
+def _load_judgments() -> dict[str, dict[str, Any]]:
+    data = _read_json_file(_judgments_path())
+    return data if isinstance(data, dict) else {}
+
+
+def issue_key(issue: dict[str, Any]) -> str:
+    """The fingerprint a judgment is kept against."""
+    message = _FINGERPRINT_DATE.sub("", str(issue.get("message") or ""))
+    message = _FINGERPRINT_NUMBER.sub("#", message).strip().lower()
+    raw = "|".join([str(issue.get("cohort") or ""), str(issue.get("type") or ""),
+                    str(issue.get("variable") or "").strip().lower(), str(issue.get("row") or ""), message])
+    return hashlib.sha1(raw.encode("utf-8"), usedforsecurity=False).hexdigest()[:16]
+
+
+def _with_judgments(issues: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Copies of the issues with their key and judgment (the stored payload is shared, so never changed)."""
+    judgments = _load_judgments()
+    out = []
+    for i in issues:
+        key = issue_key(i)
+        j = judgments.get(key) or {}
+        out.append({**i, "key": key, "judgment": j.get("judgment"), "judged_by": j.get("by"), "judged_at": j.get("at")})
+    return out
+
+
+@router.put("/data-quality/judgments")
+def set_judgment(body: dict[str, Any], user: Any = Depends(get_current_user)) -> dict[str, Any]:
+    """Judge one issue: body {"cohort", "key", "judgment"}, judgment one of
+    JUDGMENTS, or null to clear it. Admins only."""
+    _require_admin(user)
+    cohort_id = _known_cohort(str(body.get("cohort") or ""))
+    key = body.get("key")
+    if not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{16}", key):
+        raise HTTPException(status_code=422, detail="key must be the issue's key.")
+    judgment = body.get("judgment")
+    if judgment is not None and judgment not in JUDGMENTS:
+        raise HTTPException(status_code=422, detail=f"judgment must be one of {', '.join(JUDGMENTS)}, or null.")
+    now = datetime.now().isoformat(timespec="seconds")
+    with _judgments_lock:
+        data = _load_judgments()
+        if judgment is None:
+            data.pop(key, None)
+        else:
+            data[key] = {"cohort": cohort_id, "judgment": judgment, "by": user.get("email"), "at": now,
+                         "type": body.get("type"), "variable": body.get("variable")}
+        _write_json_file(_judgments_path(), data)
+    entry = data.get(key) or {}
+    return {"key": key, "judgment": entry.get("judgment"), "judged_by": entry.get("by"), "judged_at": entry.get("at")}
+
+
 @router.get("/cohort-data-quality/access")
 def cohort_data_quality_access(user: Any = Depends(get_current_user)) -> dict[str, Any]:
     """The cohorts whose issues this user may see on the explore page: shared
@@ -1749,7 +1825,7 @@ def cohort_data_quality(cohort: str, user: Any = Depends(get_current_user)) -> d
     sharing = _sharing_of(cohort_id)
     allowed = set(sharing["types"])
     full = _stored_payload_or_202()
-    issues = [i for i in full["issues"] if i["cohort"] == cohort_id and i["type"] in allowed]
+    issues = _with_judgments([i for i in full["issues"] if i["cohort"] == cohort_id and i["type"] in allowed])
     counted = [i for i in issues if i["type"] not in NOT_FOR_OWNERS]
     variables = {i["variable"].strip().lower() for i in counted if i.get("variable")}
     summary = dict(full["cohort_summary"].get(cohort_id) or {})
@@ -1764,6 +1840,7 @@ def cohort_data_quality(cohort: str, user: Any = Depends(get_current_user)) -> d
         "categories": full["categories"],
         "types": [t for t in full["types"] if t["key"] in allowed],
         "issues": issues,
+        "judgments": JUDGMENTS,
         "check_status": {cohort_id: {k: v for k, v in (full["check_status"].get(cohort_id) or {}).items() if k in allowed}},
         "cohort_summary": {cohort_id: summary},
         "sources": {
