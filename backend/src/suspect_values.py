@@ -255,6 +255,20 @@ def _log_gap(value: Optional[float], q1: Optional[float], q3: Optional[float]) -
     return 0.0
 
 
+def _stands_apart(value: Optional[float], q1: Optional[float], q3: Optional[float],
+                  spread: Optional[float]) -> bool:
+    """Whether `value` stands far apart from the body of its column: at least
+    _DETACHED_LOG_IQRS log-IQRs beyond the quartiles, or, where a log is not
+    defined, at least 10 spreads beyond them."""
+    log_gap = _log_gap(value, q1, q3)
+    if log_gap is not None:
+        return log_gap >= _DETACHED_LOG_IQRS
+    if value is None or q1 is None or q3 is None or not spread:
+        return False
+    gap = (value - q3) / spread if value >= q3 else (q1 - value) / spread if value <= q1 else 0.0
+    return gap >= 10
+
+
 def _tiered(value: Optional[float], tiers: list[tuple[float, int]]) -> int:
     """Points for a ratio, from the highest tier it clears."""
     if value is None:
@@ -362,7 +376,15 @@ def score_record(rec: dict[str, Any]) -> dict[str, Any]:
     suspect = None
     likely_cause = "extreme outlier"
     for value in candidates:
-        shape = _sentinel_shape(value)
+        # The shape of a literal (9.9, 99, -1) is no evidence on its own: HbA1c
+        # 9.9 against a median of 5.7 is a plausible measurement. It counts only
+        # when the value also stands far apart from the body of the column (999
+        # in a column running 0 to 200). Where most observations sit on one
+        # value the quartiles say nothing, and only whole-number codes count.
+        apart = (float(value) == int(value)) if degenerate else _stands_apart(value, q1, q3, spread)
+        shape = _sentinel_shape(value) if apart else None
+        # A sibling of a declared code (999 where 9999 is declared) is evidence
+        # from the dictionary itself, wherever it sits.
         sibling = _same_code_family(rec["declared_missing"], value)
         if shape or sibling:
             suspect = value

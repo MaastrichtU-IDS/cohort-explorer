@@ -205,3 +205,31 @@ def test_judging_an_issue(data_quality, monkeypatch):
     for bad in ({"cohort": "COH", "key": key, "judgment": "maybe"}, {"cohort": "COH", "key": "../x", "judgment": "later"}):
         with pytest.raises(data_quality.HTTPException):
             data_quality.set_judgment(bad, user)
+
+
+def test_a_value_shaped_like_a_code_is_no_issue_close_to_the_column(qc):
+    # HbA1c up to 9.9 against a median of 5.7 is a plausible measurement, not a missing code.
+    rng = np.random.default_rng(1)
+    values = [f"{v:.1f}" for v in rng.normal(5.8, 0.6, 60).clip(3.7, 9.0)] + ["9.9"]
+    txt = pd.Series(values)
+    numbers = qc["parse_numbers"](txt)
+    found = qc["_qc_value_issues"]("hba1c", txt, numbers, [], len(txt), 2)
+    assert not [i for i in found if i["type"] == "values.undeclared_missing_code"]
+    # 999 in the same column stands far apart, and is one.
+    txt = pd.Series(values[:-1] + ["999"])
+    found = qc["_qc_value_issues"]("hba1c", txt, qc["parse_numbers"](txt), [], len(txt), 2)
+    assert [i["cells"] for i in found if i["type"] == "values.undeclared_missing_code"] == [[[62, "999"]]]
+
+
+def test_the_page_judges_code_shaped_values_the_same_way(monkeypatch):
+    sys.path.insert(0, str(SRC.parent))
+    suspect_values = pytest.importorskip("src.suspect_values")
+    base = {"variable": "hba1c", "median": 5.7, "q1": 5.3, "q3": 6.2, "iqr": 0.9, "mean": 5.8,
+            "trimmed_mean": 5.78, "std": 0.7, "mad": 0.45, "zero_fraction": 0.0, "minimum": 3.7,
+            "declared_missing": [], "declared_max": None, "declared_min": None}
+    plausible = suspect_values.score_record({**base, "maximum": 9.9})
+    assert plausible["likely_cause"] != "undeclared missing code"
+    assert not any("all-nines" in r for r in plausible["reasons"])
+    code = suspect_values.score_record({**base, "maximum": 999.0, "mean": 22.0, "std": 120.0})
+    assert code["likely_cause"] == "undeclared missing code"
+    assert "999 is an all-nines literal" in code["reasons"]

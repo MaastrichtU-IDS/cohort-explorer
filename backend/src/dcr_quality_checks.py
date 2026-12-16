@@ -159,6 +159,18 @@ def _qc_sentinel_shape(value):
     return None
 
 
+def _qc_stands_apart(value, q1, q3, iqr):
+    """Whether a value stands far from the body of its column (as on the page):
+    _QC_DETACHED_LOG_IQRS log-IQRs beyond the quartiles, or _QC_OUTLIER_IQRS IQRs
+    where a log is not defined."""
+    if value > 0 and q1 > 0 and q3 > q1:
+        width = _qc_math.log(q3) - _qc_math.log(q1)
+        gap = (_qc_math.log(value) - _qc_math.log(q3)) if value >= q3 else (_qc_math.log(q1) - _qc_math.log(value))
+        return gap / width >= _QC_DETACHED_LOG_IQRS
+    gap = (value - q3) if value >= q3 else (q1 - value)
+    return gap / iqr >= _QC_OUTLIER_IQRS
+
+
 def _qc_sibling_code(declared, value):
     """The declared code this value looks like a sibling of: 999 when 9999 is declared."""
     vd = _qc_digits(value)
@@ -405,10 +417,21 @@ def _qc_value_issues(name, txt, numbers, codes, n_rows, row_offset):
         if len(rest) == 0 or (rest.min() < value < rest.max()):
             continue
         if iqr > 0:
-            if q1 - 3 * iqr <= value <= q3 + 3 * iqr:
+            # The shape alone (9.9, 99, -1) is no evidence: HbA1c 9.9 against a
+            # median of 5.7 is a plausible value. It counts only far from the
+            # body of the column, as the Data quality page judges it. A sibling of
+            # a declared code needs only to sit beyond the column's spread.
+            if shape and not _qc_stands_apart(value, q1, q3, iqr):
+                shape = None
+            if not shape and (not sibling or q1 - 3 * iqr <= value <= q3 + 3 * iqr):
                 continue
         elif value == median or at.mean() >= 0.5:
             continue
+        elif shape and float(value) != int(value):
+            # The quartiles have collapsed: only a whole-number code counts by its shape.
+            shape = None
+            if not sibling:
+                continue
         why = shape or ""
         if sibling:
             why = (why + ", and " if why else "") + f"a sibling of the declared code {sibling}"
