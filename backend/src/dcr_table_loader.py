@@ -13,13 +13,31 @@ parse_numbers, parse_integers, parse_dates), so an integer column never turns
 into floats, a leading zero is never lost, and a literal "NA" stays "NA" until
 the dictionary says it is a missing code.
 
+CSV files are split into fields by the standard library's csv module, which
+converts nothing and decides nothing. A file must be a rectangle under its
+header: a row with more or fewer values than the header has columns, a column
+with values but no name, a name used twice or a quote left open is not worked
+around but reported (StructureProblem), every such problem of the file at once.
+
 SPSS files are rendered the way SPSS displays them: numbers with the number of
 decimals of their display format, N formats with their leading zeros, and
 dates in ISO form (YYYY-MM-DD, YYYY-MM-DD HH:MM:SS, YYYY-MM, YYYY-Qn, YYYY-Www)
 at the precision that format shows. Value labels are never applied: they are
 returned beside the data in the load info.
 
+When a data file or a dictionary is not what the scripts expect, a script does
+not work around it and does not raise either: the clean room intercepts an
+exception and shows its message badly. It writes the problem to
+/output/error-message.txt, prints it, and ends normally (stop_run), so that
+whoever pressed Run reads exactly what is wrong. read_or_stop reads a script's
+inputs that way; stop_if_stopped passes on the message of an earlier node.
+
 Public functions:
+    read_or_stop(data, dictionary) -> (data, info, dictionary), or stops the script
+    read_inputs(data, dictionary)  -> (data, info, dictionary, problems), never stops
+    stop_run(message)             -> error-message.txt, printed, normal end of the script
+    stop_if_stopped(folder, node) -> stops with an earlier node's error-message.txt
+    check_dictionary(df, columns) -> the dictionary with its column names normalised
     load_table(path)              -> (DataFrame of str, info dict)
     load_data_as_text(path, notes) -> (DataFrame of str, notes)
     parse_numbers(tokens)         -> float Series (NaN where not a number)
@@ -33,16 +51,140 @@ Public functions:
     is_numeric_column(values, codes), cap_outliers(full, part, codes, z)
 """
 
+import csv as _tl_csv
 import datetime as _tl_dt
 import decimal as _tl_decimal
 import math as _tl_math
 import os as _tl_os
 import re as _tl_re
+import sys as _tl_sys
 import tempfile as _tl_tempfile
 import zipfile as _tl_zipfile
 
 import numpy as np
 import pandas as pd
+
+# ---------------------------------------------------------------------------
+# Problems with the input files, and how a script stops on them
+# ---------------------------------------------------------------------------
+
+ERROR_MESSAGE_FILE = "error-message.txt"
+_TL_STOP_HEADING = "THE SCRIPT STOPPED WITHOUT COMPUTING ITS RESULTS."
+
+
+class StructureProblem(ValueError):
+    """A data file or a dictionary does not have the structure the scripts expect.
+
+    `problems` holds one sentence per problem, saying what is wrong and where:
+    rows, columns, counts and names, never cell values, because whoever runs
+    the script need not be the data owner.
+    """
+
+    def __init__(self, problems, file=""):
+        self.problems = [problems] if isinstance(problems, str) else list(problems)
+        self.file = file
+        listed = "\n".join("- " + p for p in self.problems)
+        super().__init__(f"{file}:\n{listed}" if file else listed)
+
+
+def stop_run(message, output_dir="/output"):
+    """End the script normally after writing `message` to <output_dir>/error-message.txt.
+
+    The clean room intercepts an exception and shows its message badly, but it
+    shows the files a script wrote. So the message is written there (and
+    printed, and added to the room's live log where there is one), and the
+    script ends with exit status 0: sys.exit(0) is a normal end, not an error.
+    """
+    text = f"{_TL_STOP_HEADING}\n\n{str(message).strip()}\n"
+    try:
+        _tl_os.makedirs(output_dir, exist_ok=True)
+        with open(_tl_os.path.join(output_dir, ERROR_MESSAGE_FILE), "w", encoding="utf-8") as fh:
+            fh.write(text)
+    except OSError as e:
+        print(f"({ERROR_MESSAGE_FILE} could not be written: {e})")
+    print(text, flush=True)
+    try:
+        with open("/worker/logs", "a", encoding="utf-8") as fh:
+            fh.write(text)
+    except OSError:
+        pass
+    _tl_sys.exit(0)
+
+
+def stop_if_stopped(upstream, node_name, output_dir="/output"):
+    """Stop with the message of an earlier node whose results this script needs,
+    when that node stopped (it left error-message.txt in its output, `upstream`)."""
+    path = _tl_os.path.join(upstream, ERROR_MESSAGE_FILE)
+    if not _tl_os.path.isfile(path):
+        return
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        earlier = fh.read().strip()
+    if earlier.startswith(_TL_STOP_HEADING):
+        earlier = earlier[len(_TL_STOP_HEADING):].strip()
+    stop_run(f"This script needs the results of the node {node_name}, which stopped. Its message:\n\n{earlier}",
+             output_dir)
+
+
+def _tl_problems_under(heading, error):
+    return heading + "\n" + "\n".join("- " + p for p in error.problems)
+
+
+def _tl_not_there(name, path, hint):
+    # A file another node makes (an airlock fragment, the pooled dataset) is not
+    # there when that node stopped: its error-message.txt sits where the file would.
+    earlier_path = _tl_os.path.join(_tl_os.path.dirname(path), ERROR_MESSAGE_FILE)
+    if _tl_os.path.dirname(path).rstrip("/") not in ("", "/input") and _tl_os.path.isfile(earlier_path):
+        with open(earlier_path, encoding="utf-8", errors="replace") as fh:
+            earlier = fh.read().strip()
+        if earlier.startswith(_TL_STOP_HEADING):
+            earlier = earlier[len(_TL_STOP_HEADING):].strip()
+        return f"{name} ({path}) was not made: the node that makes it stopped. Its message:\n\n{earlier}"
+    return f"{name} ({path}) is not in this clean room: it has not been uploaded yet." + (f" {hint}" if hint else "")
+
+
+def read_inputs(data=None, dictionary=None, data_name="The data file", dictionary_name="The data dictionary",
+                hint=""):
+    """A script's data file and/or dictionary, read without stopping.
+
+    Returns (data_df, data_info, dictionary_df, problems). The dictionary is
+    checked with check_dictionary, against the data's columns when both are
+    read. `problems` holds, as text for whoever runs the script, everything
+    that is wrong with either file: a file not uploaded yet, or every
+    structural problem found in it. `hint` is added when the data file is
+    missing (such as where to select it in the Development tab).
+    """
+    problems = []
+    data_df = data_info = dictionary_df = None
+    if data is not None:
+        try:
+            data_df, data_info = load_table(data)
+        except FileNotFoundError:
+            problems.append(_tl_not_there(data_name, data, hint))
+        except StructureProblem as e:
+            problems.append(_tl_problems_under(f"{data_name} ({data}) cannot be read as the scripts expect:", e))
+    if dictionary is not None:
+        try:
+            raw, _info = load_table(dictionary)
+            dictionary_df = check_dictionary(raw, list(data_df.columns) if data_df is not None else None)
+        except FileNotFoundError:
+            problems.append(f"{dictionary_name} ({dictionary}) is not in this clean room: it has not been "
+                            "uploaded yet.")
+        except StructureProblem as e:
+            problems.append(_tl_problems_under(
+                f"{dictionary_name} ({dictionary}) does not have the structure the scripts expect:", e))
+    return data_df, data_info, dictionary_df, problems
+
+
+def read_or_stop(data=None, dictionary=None, data_name="The data file", dictionary_name="The data dictionary",
+                 hint=""):
+    """read_inputs, stopping the script (stop_run) with every problem of both
+    files in one message, so that one round with the data owner fixes them all.
+    Returns (data_df, data_info, dictionary_df)."""
+    data_df, data_info, dictionary_df, problems = read_inputs(data, dictionary, data_name, dictionary_name, hint)
+    if problems:
+        stop_run("\n\n".join(problems))
+    return data_df, data_info, dictionary_df
+
 
 # ---------------------------------------------------------------------------
 # File kind
@@ -69,6 +211,8 @@ def _tl_kind(path):
 
 _TL_SEPARATORS = (",", ";", "\t", "|")
 _TL_SEPARATOR_NAMES = {",": "comma", ";": "semicolon", "\t": "tab", "|": "pipe"}
+# The csv module refuses a field over 128 KB by default; a free-text cell may be longer.
+_TL_CSV_FIELD_LIMIT = 2 ** 31 - 1
 
 
 def _tl_count_outside_quotes(line, sep):
@@ -81,36 +225,168 @@ def _tl_count_outside_quotes(line, sep):
     return n
 
 
+def _tl_sniff_separator(path, enc):
+    # The separator the header (the first line that is not blank) uses most, outside quotes.
+    line = ""
+    with open(path, encoding=enc, newline="") as fh:
+        for candidate in fh:
+            if candidate.strip():
+                line = candidate
+                break
+    counts = {s: _tl_count_outside_quotes(line, s) for s in _TL_SEPARATORS}
+    sep, best = ",", counts[","]
+    for s in _TL_SEPARATORS[1:]:
+        if counts[s] > best:
+            sep, best = s, counts[s]
+    return sep
+
+
+def _tl_where(row, line):
+    # Rows are counted as a spreadsheet shows them: the header is row 1, a blank
+    # line is a row, and a cell holding a line break does not start a new one.
+    # The line of the file is added when it differs.
+    return f"row {row}" if row == line else f"row {row} (line {line} of the file)"
+
+
+def _tl_header_problems(header):
+    # The scripts match names without case and surrounding spaces, so "Age" and
+    # "age " are one name to them: two columns sharing it cannot both be read.
+    seen, repeated = {}, []
+    for pos, name in enumerate(header):
+        key = name.strip().lower()
+        if not key:
+            continue
+        if key in seen:
+            first = seen[key]
+            repeated.append(f"'{header[first]}' (column {first + 1}) and '{name}' (column {pos + 1})")
+        else:
+            seen[key] = pos
+    if not repeated:
+        return []
+    return [f"The header names a column more than once (names are compared without case and surrounding spaces, "
+            f"as the scripts match them): {'; '.join(repeated)}. Give every column a name of its own."]
+
+
+def _tl_row_count_problem(mismatched, width):
+    # mismatched: (row, line, number of values, whether the values past the header's last column are all empty)
+    listed = "; ".join(f"{_tl_where(row, line)} has {n}" + (" (the extra ones empty)" if empty else "")
+                       for row, line, n, empty in mismatched[:20])
+    more = f"; and {len(mismatched) - 20} more row(s)" if len(mismatched) > 20 else ""
+    if all(empty for _row, _line, _n, empty in mismatched):
+        why = ("These rows end with a separator after the last column, and the header line does not: remove the "
+               "separator(s) at the end of these rows, or give the extra column a name in the header.")
+    else:
+        why = ("A row with more values usually holds the separator inside a value that is not quoted (such as a "
+               "decimal comma in a comma-separated file); a row with fewer values usually comes from a value holding "
+               "a line break without quotes, which splits one row in two, or from a line that was cut short.")
+    return (f"The header has {width} columns, but {len(mismatched)} row(s) have a different number of values "
+            f"(rows are counted as in a spreadsheet, the header being row 1): {listed}{more}. {why}")
+
+
+def _tl_parse_csv(path, enc, sep, base):
+    """(DataFrame of str, notes) for a delimited text file that is a rectangle under its header.
+
+    Not worked around but reported, all of them together (StructureProblem):
+    - a row with more or fewer values than the header has columns (every such
+      row is named, so that one round with the data owner fixes them all);
+    - a column holding values but no name in the header;
+    - a name the header gives to two columns (without case and surrounding spaces);
+    - a quoted value that does not end with its closing quote (the reading
+      cannot go on past it);
+    - a file without a header line.
+    Left out with a note, because they hold nothing: blank lines (which still
+    count as rows, so that a record's index plus 2 stays its spreadsheet row),
+    and columns with neither a name nor a value (Excel exports those when a
+    cell beside the data was ever formatted).
+    """
+    notes, problems = [], []
+    old_limit = _tl_csv.field_size_limit(_TL_CSV_FIELD_LIMIT)
+    try:
+        with open(path, encoding=enc, newline="") as fh:
+            reader = _tl_csv.reader(fh, delimiter=sep, quotechar='"', doublequote=True, strict=True)
+            header, width, row = None, 0, 0
+            body, rows, n_blank, mismatched = [], [], 0, []
+            try:
+                for fields in reader:
+                    row += 1
+                    if not fields or (len(fields) == 1 and not fields[0].strip()):
+                        n_blank += 1
+                        continue
+                    if header is None:
+                        header, width = fields, len(fields)
+                        problems += _tl_header_problems(header)
+                        continue
+                    if len(fields) != width:
+                        mismatched.append((row, reader.line_num, len(fields),
+                                           len(fields) > width and not any(f.strip() for f in fields[width:])))
+                        continue
+                    body.append(fields)
+                    rows.append(row)
+            except _tl_csv.Error as e:
+                if mismatched:
+                    problems.append(_tl_row_count_problem(mismatched, width))
+                problems.append(f"{_tl_where(row + 1, reader.line_num).capitalize()} could not be read ({e}): a "
+                                'quoted value must end with its closing quote, and a quote inside it must be doubled '
+                                '(""). The rows after it were not read.')
+                raise StructureProblem(problems, base) from None
+    finally:
+        _tl_csv.field_size_limit(old_limit)
+    if header is None:
+        raise StructureProblem("The file is empty: it has no header line.", base)
+    if mismatched:
+        problems.append(_tl_row_count_problem(mismatched, width))
+
+    # Index: the spreadsheet row minus 2, kept as 0, 1, 2, ... unless blank
+    # lines skipped between records have made the two differ.
+    contiguous = not rows or (rows[0] == 2 and rows[-1] == len(rows) + 1)
+    df = pd.DataFrame(body, columns=range(width), dtype=object,
+                      index=None if contiguous else [r - 2 for r in rows])
+    del body
+    keep, n_dropped = [], 0
+    for pos, name in enumerate(header):
+        if not name.strip():
+            n_filled = int(df[pos].str.strip().astype(bool).sum())
+            if not n_filled:
+                n_dropped += 1
+                continue
+            problems.append(f"Column {pos + 1} has no name in the header but holds a value in {n_filled} row(s): "
+                            "give it a name, or delete the column if it is not data.")
+        keep.append(pos)
+    if problems:
+        raise StructureProblem(problems, base)
+    if n_dropped:
+        df = df.iloc[:, keep]
+        notes.append(f"{base}: {n_dropped} column(s) with neither a name in the header nor a value in any row were "
+                     "left out.")
+    df.columns = [header[pos] for pos in keep]
+    if n_blank:
+        notes.append(f"{base}: {n_blank} blank line(s) were skipped; row numbers still count them, as a "
+                     "spreadsheet does.")
+    return df, notes
+
+
 def _tl_read_csv(path, notes, info):
-    # dtype=str, keep_default_na=False and na_values=[]: pandas converts
-    # nothing. An empty cell arrives as '' and "NA", "null", "007" or
-    # "9007199254740993" arrive exactly as written.
+    # Every cell is the text between its separators: an empty cell arrives as ''
+    # and "NA", "null", "007" or "9007199254740993" arrive exactly as written.
     decode_errors = []
+    base = _tl_os.path.basename(path)
     for enc in ("utf-8-sig", "cp1252", "latin-1"):
         try:
-            with open(path, encoding=enc, newline="") as fh:
-                header = fh.readline()
-            counts = {s: _tl_count_outside_quotes(header, s) for s in _TL_SEPARATORS}
-            sep, best = ",", counts[","]
-            for s in _TL_SEPARATORS[1:]:
-                if counts[s] > best:
-                    sep, best = s, counts[s]
-            df = pd.read_csv(path, sep=sep, encoding=enc, dtype=str, keep_default_na=False,
-                             na_values=[], low_memory=False)
+            sep = _tl_sniff_separator(path, enc)
+            df, parse_notes = _tl_parse_csv(path, enc, sep, base)
         except UnicodeDecodeError as e:
             decode_errors.append(f"{enc}: {str(e)[:160]}")
             continue
-        # A short row leaves NaN in the cells it lacks: those are blanks too.
-        df = df.fillna("")
-        df.columns = [str(c) for c in df.columns]
         info["encoding"] = "utf-8" if enc == "utf-8-sig" else enc
         info["separator"] = sep
         if enc != "utf-8-sig":
-            notes.append(f"{_tl_os.path.basename(path)} is not valid UTF-8; it was read as {enc}. Check accented characters in text values.")
+            notes.append(f"{base} is not valid UTF-8; it was read as {enc}. Check accented characters in text values.")
         if sep != ",":
-            notes.append(f"{_tl_os.path.basename(path)} was read with a {_TL_SEPARATOR_NAMES[sep]} separator.")
+            notes.append(f"{base} was read with a {_TL_SEPARATOR_NAMES[sep]} separator.")
+        notes.extend(parse_notes)
         return df
-    raise ValueError("Could not decode {} as text: {}".format(path, " | ".join(decode_errors)))
+    raise StructureProblem(f"The file could not be decoded as text ({' | '.join(decode_errors)}). Save it as "
+                           "UTF-8 text (in Excel: CSV UTF-8).", base)
 
 
 # ---------------------------------------------------------------------------
@@ -294,19 +570,25 @@ def _tl_render_spss_column(col, fmt, is_string):
 
 
 def _tl_read_spss(path, notes, info):
+    base = _tl_os.path.basename(path)
     try:
         import pyreadstat  # noqa: PLC0415 (only SPSS files need it)
     except ImportError:
-        raise ValueError(f"{path} is an SPSS file, but pyreadstat is not installed in this environment")
+        raise StructureProblem("The file is an SPSS file, but this clean room's Python environment has no "
+                               "pyreadstat to read it: tell the Cohort Explorer team.", base) from None
     # user_missing=True keeps SPSS user-defined missing values as their codes;
     # apply_value_formats=False keeps codes instead of value labels. Dates are
     # taken raw and rendered here: pyreadstat converts only some SPSS date
     # formats (MOYR, QYR and WKYR come back as seconds since 1582).
     try:
-        df, meta = pyreadstat.read_sav(path, user_missing=True, apply_value_formats=False,
-                                       disable_datetime_conversion=True)
-    except TypeError:
-        df, meta = pyreadstat.read_sav(path, user_missing=True, apply_value_formats=False)
+        try:
+            df, meta = pyreadstat.read_sav(path, user_missing=True, apply_value_formats=False,
+                                           disable_datetime_conversion=True)
+        except TypeError:
+            df, meta = pyreadstat.read_sav(path, user_missing=True, apply_value_formats=False)
+    except Exception as e:
+        raise StructureProblem(f"The file starts like an SPSS file but could not be read as one "
+                               f"({type(e).__name__}: {e}).", base) from None
     formats = dict(getattr(meta, "original_variable_types", None) or {})
     storage = dict(getattr(meta, "readstat_variable_types", None) or {})
     out = pd.DataFrame(index=df.index)
@@ -362,14 +644,20 @@ def _tl_read_one(path, notes, info):
     if kind == "spss":
         return _tl_read_spss(path, notes, info), "spss"
     if kind == "zip":
-        raise ValueError(f"{path} is a zip archive inside a zip archive")
+        raise StructureProblem("The file is a zip archive inside a zip archive.", _tl_os.path.basename(path))
     return _tl_read_csv(path, notes, info), "csv"
 
 
 def _tl_read_zip(path, notes, info):
+    base = _tl_os.path.basename(path)
     with _tl_tempfile.TemporaryDirectory() as tmpdir:
-        with _tl_zipfile.ZipFile(path, "r") as zf:
-            zf.extractall(tmpdir)
+        try:
+            with _tl_zipfile.ZipFile(path, "r") as zf:
+                zf.extractall(tmpdir)
+        except (_tl_zipfile.BadZipFile, RuntimeError, NotImplementedError) as e:
+            # RuntimeError: a password; NotImplementedError: a compression method zipfile lacks.
+            raise StructureProblem(f"The file starts like a zip archive but could not be unpacked "
+                                   f"({type(e).__name__}: {e}).", base) from None
         data_files = []
         for root, _dirs, files in _tl_os.walk(tmpdir):
             if "__MACOSX" in root.split(_tl_os.sep):
@@ -378,7 +666,8 @@ def _tl_read_zip(path, notes, info):
                 if not fn.startswith(".") and fn.lower().endswith(_TL_DATA_EXTENSIONS):
                     data_files.append(_tl_os.path.join(root, fn))
         if not data_files:
-            raise ValueError("No CSV or SPSS files found in the zip archive")
+            raise StructureProblem("The zip archive holds no CSV or SPSS file (.csv, .tsv, .txt, .sav, .zsav).",
+                                   base)
         data_files = sorted(data_files)
         frames, headers, first_file = [], None, None
         for data_file in data_files:
@@ -387,9 +676,11 @@ def _tl_read_zip(path, notes, info):
             if headers is None:
                 headers, first_file = cols, _tl_os.path.basename(data_file)
             elif set(cols) != set(headers):
-                raise ValueError(
-                    "Header mismatch between files in the archive; refusing to continue. "
-                    f"'{first_file}' vs '{_tl_os.path.basename(data_file)}'. Columns only in the first file: {sorted(set(headers) - set(cols))}. Columns only in this file: {sorted(set(cols) - set(headers))}.")
+                raise StructureProblem(
+                    f"The files of the archive do not have the same columns: '{first_file}' and "
+                    f"'{_tl_os.path.basename(data_file)}'. Columns only in the first: "
+                    f"{sorted(set(headers) - set(cols))}. Columns only in the second: {sorted(set(cols) - set(headers))}.",
+                    base)
             frames.append(d)
         info["files"] = [_tl_os.path.basename(f) for f in data_files]
         if len(frames) > 1:
@@ -405,6 +696,11 @@ def load_table(path):
     what the reader noticed (fit for a data-issues report; counts and names
     only, never values), and for SPSS info['spss'] holds the display formats,
     value labels and user-missing declarations, none of them applied.
+    For a CSV, a record's index plus 2 is its row in a spreadsheet (the header
+    is row 1; skipped blank lines still count); for SPSS, index plus 1 is the
+    case number. A zip archive's files are stacked and numbered anew.
+    Raises FileNotFoundError when the file is not there, and StructureProblem,
+    listing every problem found, when it is not a table the scripts can read.
     """
     notes = []
     info = {"notes": notes, "path": path, "spss": None}
@@ -733,6 +1029,77 @@ def dictionary_missing_codes(dictionary):
         if parsed:
             codes[str(name).strip().lower()] = parsed
     return codes
+
+
+# The spellings of the needed columns that the explorer's upload accepts, mapped
+# as it maps them (upload.normalize_column_name): spaces as written, any case.
+_TL_DICTIONARY_SPELLINGS = {"VARIABLE NAME": "VARIABLENAME", "VARIABLE LABEL": "VARIABLELABEL", "VAR TYPE": "VARTYPE"}
+_TL_DICTIONARY_NEEDED = ("VARIABLENAME", "VARIABLELABEL", "VARTYPE")
+
+
+def check_dictionary(dictionary, data_columns=None):
+    """The data dictionary as the scripts look it up, or a StructureProblem naming every problem.
+
+    `dictionary` is a dictionary file as load_table read it. Its column names
+    are stripped and upper-cased, with VARIABLE NAME, VARIABLE LABEL and VAR TYPE
+    written VARIABLENAME, VARIABLELABEL and VARTYPE, as the upload writes them;
+    rows with no value at all are left out. The problems:
+    - a column the scripts need is missing (VARIABLENAME, VARIABLELABEL, VARTYPE),
+      or two columns are the same once spelled that way;
+    - a row holds values but no variable name;
+    - a variable name is used twice (without case and surrounding spaces);
+    - the dictionary describes no variable, or none of its variables is a column
+      of the data (data_columns, when given): the dictionary of another cohort.
+    Rows are numbered as in a spreadsheet (the header is row 1).
+    """
+    names = []
+    for c in dictionary.columns:
+        key = str(c).strip().upper()
+        names.append(_TL_DICTIONARY_SPELLINGS.get(key, key))
+    problems, first_at = [], {}
+    for pos, name in enumerate(names):
+        if name in first_at:
+            problems.append(f"Columns {first_at[name] + 1} ('{dictionary.columns[first_at[name]]}') and {pos + 1} "
+                            f"('{dictionary.columns[pos]}') are the same column, {name}.")
+        else:
+            first_at[name] = pos
+    missing = [n for n in _TL_DICTIONARY_NEEDED if n not in first_at]
+    if missing:
+        problems.append(f"The column(s) {', '.join(missing)} are missing (VARIABLE NAME, VARIABLE LABEL and "
+                        "VAR TYPE are accepted for them too).")
+    if problems:
+        raise StructureProblem(problems)
+
+    d = dictionary.copy()
+    d.columns = names
+    filled = d.apply(lambda col: col.astype(str).str.strip() != "")
+    d = d[filled.any(axis=1)]
+    name = d["VARIABLENAME"].astype(str).str.strip()
+    nameless = [int(i) + 2 for i in name.index[name == ""]]
+    if nameless:
+        listed = ", ".join(str(r) for r in nameless[:20]) + (f" and {len(nameless) - 20} more" if len(nameless) > 20 else "")
+        problems.append(f"{len(nameless)} row(s) hold values but no variable name: row(s) {listed}.")
+    key = name.str.lower()
+    repeated = key[(key != "") & key.duplicated(keep=False)]
+    if len(repeated):
+        rows_of = {}
+        for i, k in repeated.items():
+            rows_of.setdefault(k, []).append(int(i) + 2)
+        listed = "; ".join(f"'{name[repeated.index[repeated == k][0]]}' (rows {', '.join(map(str, r))})"
+                           for k, r in list(rows_of.items())[:20])
+        more = f"; and {len(rows_of) - 20} more" if len(rows_of) > 20 else ""
+        problems.append(f"{len(rows_of)} variable name(s) are used more than once (names are compared without "
+                        f"case and surrounding spaces): {listed}{more}.")
+    named = set(key[key != ""])
+    if not named:
+        problems.append("The dictionary describes no variable.")
+    elif data_columns is not None and not named & {str(c).strip().lower() for c in data_columns}:
+        problems.append(f"None of its {len(named)} variable names is a column of the data file, which has "
+                        f"{len(data_columns)} columns: it may be the dictionary of another cohort, or the data file "
+                        "another cohort's.")
+    if problems:
+        raise StructureProblem(problems)
+    return d.reset_index(drop=True)
 
 
 def missing_code_mask(values, codes):

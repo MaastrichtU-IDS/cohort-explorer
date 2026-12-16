@@ -398,26 +398,19 @@ def _render_stats_panel(ax, title, stats_lines):
 def c1_data_dict_check(cohort_id: str) -> str:
     raw_script = """
 import pandas as pd
-import decentriq_util
 import zipfile
 import os
 import tempfile
 
 {table_loader}
 
-# Load the metadata dictionary
-dictionary_df = decentriq_util.read_tabular_data("/input/{cohort_id}-metadata")
-try:
-    varname_col = [x for x in ['VARIABLE NAME', 'VARIABLENAME', 'VAR NAME'] if x in dictionary_df.columns][0]
-except:
-    raise ValueError("The dictionary file does not contain a 'VARIABLE NAME'/'VARIABLENAME' column.")
+# The data and its dictionary, read by the shared reader (the dictionary's
+# columns by name, every value as text). A problem with either stops this script
+# with error-message.txt, naming every problem of both files.
+dataset_df, _load_info, dictionary_df = read_or_stop(data="/input/{cohort_id}", dictionary="/input/{cohort_id}-metadata")
+varname_col = 'VARIABLENAME'
 
 print("metadata variable names: ", [v for v in dictionary_df[varname_col]])
-
-# Load the dataset using the helper function
-dataset_df, _load_info = load_table("/input/{cohort_id}")
-    
-    
 
 # Extract 'VARIABLE NAME' column from dictionary and dataset column names
 dictionary_variables = set([x.strip() for x in dictionary_df[varname_col].unique()])
@@ -436,8 +429,7 @@ pd.DataFrame({'In Dictionary Not in Dataset': list(in_dictionary_not_in_dataset)
 
 
 def c2_save_to_json(cohort_id: str) -> str:
-    raw_script = """import decentriq_util
-import pandas as pd
+    raw_script = """import pandas as pd
 import os
 import json
 from pprint import pprint
@@ -446,23 +438,19 @@ import tempfile
 {shared_helpers}
 {quality_checks}
 
-# Load dictionary
-dictionary = decentriq_util.read_tabular_data("/input/{cohort_id}-metadata")
+# The data and its dictionary, read by the shared reader. Nothing is converted:
+# a blank cell arrives as '' and literal strings such as "NA" stay literal, so
+# the scripts - not a library - decide what counts as missing. The dictionary's
+# columns are found by name (VARIABLENAME, VARTYPE, ... whatever their case). A
+# problem with either file stops this script with error-message.txt, naming
+# every problem of both files.
+data, _load_info, dictionary = read_or_stop(data="/input/{cohort_id}", dictionary="/input/{cohort_id}-metadata")
 
-# Clean column names to ensure uniformity
-dictionary.columns = dictionary.columns.str.strip().str.upper()
-
-varname_col = [x for x in ['VARIABLE NAME', 'VARIABLENAME', 'VAR NAME'] if x in dictionary.columns][0]
-vartype_col = [x for x in ['VAR TYPE', 'VARTYPE'] if x in dictionary.columns][0]
-varlabel_col = [x for x in ['VARIABLE LABEL', 'VARIABLELABEL', 'VAR LABEL'] if x in dictionary.columns][0]
+varname_col, vartype_col, varlabel_col = 'VARIABLENAME', 'VARTYPE', 'VARIABLELABEL'
 
 dictionary[varname_col] = dictionary[varname_col].str.strip().str.lower()
 dictionary[vartype_col] = dictionary[vartype_col].str.strip().str.lower()
 
-# Load the data as raw text. Nothing is auto-converted: a blank cell arrives
-# as '' and literal strings such as "NA" stay literal, so we - not pandas -
-# decide what counts as missing.
-data, _load_info = load_table("/input/{cohort_id}")
 load_notes = list(_load_info["notes"])
 # Row numbers in the data-quality report are those a data owner finds in the
 # file: the spreadsheet row of a CSV (the header is row 1), the case of SPSS.
@@ -694,7 +682,6 @@ import seaborn as sns
 from scipy.stats import shapiro, skew, kurtosis, zscore, normaltest, median_abs_deviation, trim_mean, entropy, chi2
 from scipy.stats import ttest_ind, mannwhitneyu, kruskal, spearmanr, pearsonr, chi2_contingency
 import warnings
-import decentriq_util
 import re
 from datetime import datetime
 import json
@@ -764,18 +751,24 @@ def _identity_lines(column, details):
 # Load the dataset with corrected missing values replaced with NA from previous step
 # data_correct_missing = pd.read_csv("/input/C3_map_missing_do_not_run/data_correct.csv", low_memory=False)
 
+# c2 stops on a problem with the data or the dictionary. This script needs its
+# results, so it then stops too, with c2's message.
+stop_if_stopped("/input/c2_save_to_json", "c2_save_to_json")
+
 #Load the JSON files from C2
 vars_details = pd.read_json("/input/c2_save_to_json/variable_details.json")
 
 with open("/input/c2_save_to_json/data_issues.json") as f:
     data_issues = json.load(f)
 
-# Load the data as raw text (pandas performs no NA conversion), then rebuild a
-# clean frame holding ONLY the valid values. Empty, coded-missing and invalid
-# cells all become NaN here; their counts are preserved in completeness_by_var
-# so the two kinds of missing are never conflated.
-load_notes = []
-raw_data, load_notes = load_data_as_text("/input/{cohort_id}", load_notes)
+# Load the data as raw text (nothing is converted), then rebuild a clean frame
+# holding ONLY the valid values. Empty, coded-missing and invalid cells all
+# become NaN here; their counts are preserved in completeness_by_var so the two
+# kinds of missing are never conflated. The dictionary (its columns by name)
+# gives the labels, units and concepts of the outputs. A problem with either
+# file stops this script with error-message.txt.
+raw_data, _load_info, metadata_dictionary = read_or_stop(data="/input/{cohort_id}", dictionary="/input/{cohort_id}-metadata")
+load_notes = list(_load_info["notes"])
 raw_data.columns = [str(c).lower().strip() for c in raw_data.columns]
 for _note in load_notes:
     data_issues.append(_note)
@@ -1590,12 +1583,12 @@ def write_structured_v2(structured_stats, stratifier_meta=None):
     # Writes a typed, aggregate-only EDA output to a NEW file (v2), never
     # overwriting the legacy eda_output_{cohort_id}.json.
     try:
-        meta = decentriq_util.read_tabular_data("/input/{cohort_id}-metadata")
-        varname_col = [x for x in ['VARIABLE NAME', 'VARIABLENAME', 'VAR NAME'] if x in meta.columns][0]
+        meta = metadata_dictionary
+        varname_col = 'VARIABLENAME'
         meta_lookup = {}
         for _, r in meta.iterrows():
             vn = str(r[varname_col]).lower().strip()
-            meta_lookup[vn] = {c.strip().lower(): (None if pd.isna(r[c]) else r[c]) for c in meta.columns}
+            meta_lookup[vn] = {c.strip().lower(): (None if str(r[c]).strip() == '' else r[c]) for c in meta.columns}
     except Exception as e:
         print("v2: could not read metadata for enrichment:", e)
         meta_lookup = {}
@@ -2175,8 +2168,8 @@ def create_save_graph(df, varname, stats_text, vartype, category_mapping=None):
 
 
 def integrate_eda_with_metadata(vars_stats):
-    meta_data = decentriq_util.read_tabular_data("/input/{cohort_id}-metadata")
-    varname_col = [x for x in ['VARIABLE NAME', 'VARIABLENAME', 'VAR NAME'] if x in meta_data.columns][0]
+    meta_data = metadata_dictionary.copy()
+    varname_col = 'VARIABLENAME'
     metadata_vars = [x.lower().strip() for x in meta_data[varname_col].values]
     meta_data.columns = [c.strip() + " (metadata dictionary)" if c.upper() != varname_col else c.strip() for c in meta_data.columns]
     #print("vars from var_stats:", vars_stats.keys())
@@ -2295,7 +2288,6 @@ import matplotlib.patches as mpatches
 from matplotlib.path import Path as MplPath
 import re
 import json
-import decentriq_util
 import zipfile
 import tempfile
 import os
@@ -2323,6 +2315,10 @@ warnings.filterwarnings('ignore')
 #     move between categories across consecutive visits.
 # ---------------------------------------------------------------------------
 
+# c2 stops on a problem with the data or the dictionary. This script needs its
+# results, so it then stops too, with c2's message.
+stop_if_stopped("/input/c2_save_to_json", "c2_save_to_json")
+
 data_issues = []
 try:
     with open("/input/c2_save_to_json/data_issues.json") as f:
@@ -2332,8 +2328,8 @@ except Exception:
 
 vars_details = pd.read_json("/input/c2_save_to_json/variable_details.json")
 
-load_notes = []
-raw_data, load_notes = load_data_as_text("/input/{cohort_id}", load_notes)
+raw_data, _load_info, _unused = read_or_stop(data="/input/{cohort_id}")
+load_notes = list(_load_info["notes"])
 raw_data.columns = [str(c).lower().strip() for c in raw_data.columns]
 for _note in load_notes:
     data_issues.append(_note)
@@ -3008,7 +3004,6 @@ def shuffle_data(cohort_id: str) -> str:
     raw_script = """
 import pandas as pd
 import numpy as np
-import decentriq_util
 from datetime import datetime
 import zipfile
 import tempfile
@@ -3021,11 +3016,13 @@ SAMPLE_SIZE = 500  # Number of rows to output
 SAMPLE_FRACTION = 0.1  # Fraction of data to sample (the output is min(500, 10%))
 RANDOM_SEED = 42  # For reproducibility
 
-# Load the metadata dictionary to find patient ID variable
-dictionary_df = decentriq_util.read_tabular_data("/input/{cohort_id}-metadata")
-
-# Clean column names to ensure uniformity
-dictionary_df.columns = dictionary_df.columns.str.strip().str.upper()
+# The data and its dictionary (which names the patient ID variable), read by the
+# shared reader: every value as text, so each is shuffled and written out exactly
+# as the file holds it (SPSS: as SPSS displays it, codes rather than labels). A
+# problem with either file stops this script with error-message.txt.
+df, _load_info, dictionary_df = read_or_stop(data="/input/{cohort_id}", dictionary="/input/{cohort_id}-metadata")
+for _note in _load_info['notes']:
+    print("Data loading:", _note)
 
 # Find the patient ID variable: OMOP ID 4086934 or 40757164 first, then the
 # patient-id concept in the VARIABLE CONCEPT CODE column (snomed:184107009,
@@ -3060,12 +3057,6 @@ PII_COLUMNS = []
 if patient_id_var:
     PII_COLUMNS.append(patient_id_var)
     print(f"Added {patient_id_var} to PII columns to be removed")
-
-# Read the input data as text: every value is shuffled and written out exactly
-# as the file holds it (SPSS: as SPSS displays it, codes rather than labels).
-df, _load_info = load_table("/input/{cohort_id}")
-for _note in _load_info['notes']:
-    print("Data loading:", _note)
 
 # Store original shape
 original_rows = len(df)

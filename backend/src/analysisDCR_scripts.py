@@ -83,7 +83,6 @@ def data_fragment_script(cohort_id: str, id_variable_name: str, airlock_percenta
     """
     return _with_loader(f"""import pandas as pd
 import numpy as np
-import decentriq_util
 import os
 import zipfile
 import tempfile
@@ -94,28 +93,23 @@ log_file = os.path.join(output_dir, "fragmentation_log.txt")
 
 # @@TABLE_LOADER@@
 
-# Read the cohort data (RawDataNodeDefinition - use file path)
-# Every value is kept as the text the file holds (SPSS: as SPSS displays it), so
-# the fragment carries the cohort's values exactly: integers stay integers.
-df, _load_info = load_table("/input/{cohort_id}")
+# The cohort data and its dictionary. Every value is kept as the text the file
+# holds (SPSS: as SPSS displays it), so the fragment carries the cohort's values
+# exactly: integers stay integers. The dictionary names the numeric variables and
+# their declared missing codes, without which outliers could not be capped. A
+# problem with either file, or a file not uploaded yet, stops this script with
+# error-message.txt.
+df, _load_info, metadata_df = read_or_stop(data="/input/{cohort_id}", dictionary="/input/{cohort_id}_metadata_dictionary")
 
 with open(log_file, "a") as log:
     log.write("Loaded cohort data ({{}}) with {{}} rows and {{}} columns\\n".format(_load_info["format"], len(df), len(df.columns)))
     for _note in _load_info["notes"]:
         log.write("  {{}}\\n".format(_note))
 
-# Read the metadata dictionary
-missing_codes_by_var = {{}}
-try:
-    metadata_df, _ = load_table("/input/{cohort_id}_metadata_dictionary")
-    missing_codes_by_var = dictionary_missing_codes(metadata_df)
-    with open(log_file, "a") as log:
-        log.write("Loaded metadata dictionary with {{}} variables ({{}} with declared missing codes)\\n".format(
-            len(metadata_df), len(missing_codes_by_var)))
-except Exception as e:
-    metadata_df = None
-    with open(log_file, "a") as log:
-        log.write("Could not load metadata dictionary: {{}}\\n".format(e))
+missing_codes_by_var = dictionary_missing_codes(metadata_df)
+with open(log_file, "a") as log:
+    log.write("Loaded metadata dictionary with {{}} variables ({{}} with declared missing codes)\\n".format(
+        len(metadata_df), len(missing_codes_by_var)))
 
 # ID column name is passed from the room creation code (discovered using SNOMED/OMOP codes)
 # Replace ID column with synthetic IDs
@@ -612,31 +606,23 @@ import os
 
 # @@TABLE_LOADER@@
 
-# Every value is read as the text the file holds (SPSS: as SPSS displays it,
-# codes rather than labels); numbers are parsed where they are charted.
-def load_data(file_path, source_name):
-    try:
-        data, info = load_table(file_path)
-    except FileNotFoundError as error:
-        # Surface a clear, actionable error when the data source is not available
-        raise FileNotFoundError(
-            'Data source "' + source_name + '" was not found at path "' + file_path + '". '
-            'Please check that it has been provisioned. '
-            'If you are in "Development Mode", please check that you have selected it '
-            'from the rightside drop-down menu. (' + str(error) + ')'
-        )
-    load_notes.extend(info["notes"])
-    return data
-
-load_notes = []
-
 # Output directory (always exists in Decentriq environment)
 output_dir = "/output"
 
 HISTOGRAM_BINS = 30
 MAX_CATEGORIES = 20
 
-df = load_data(DATA_FILE, DATA_SOURCE_NAME)
+# The data source and the cohort's dictionary (categorical variables, labels and
+# the declared missing codes, which are left out of every chart and statistic).
+# Every value is read as the text the file holds (SPSS: as SPSS displays it,
+# codes rather than labels); numbers are parsed where they are charted. A problem
+# with either file, or a file not uploaded yet, stops this script with
+# error-message.txt saying exactly what is wrong.
+df, _load_info, metadata_df = read_or_stop(
+    data=DATA_FILE, dictionary="/input/{cohort_id}_metadata_dictionary",
+    data_name='The data source "' + DATA_SOURCE_NAME + '"',
+    hint='If you are in Development mode, check that it is selected in the right-hand panel.')
+load_notes = list(_load_info["notes"])
 
 # Log basic info
 log_file = os.path.join(output_dir, "visualization_log.txt")
@@ -649,34 +635,21 @@ with open(log_file, "w") as log:
         log.write("Data loading: {{}}\\n".format(_note))
     log.write("\\n")
 
-# Load metadata dictionary for categorical detection, variable labels and the
-# declared missing codes (left out of every chart and statistic)
+# The dictionary (read above, its column names as the scripts look them up):
+# categorical variables and declared missing codes
 categorical_vars = set()
-missing_codes_by_var = {{}}
-metadata_df = None
-try:
-    metadata_df, _ = load_table("/input/{cohort_id}_metadata_dictionary")
-    missing_codes_by_var = dictionary_missing_codes(metadata_df)
-    with open(log_file, "a") as log:
-        log.write("Metadata columns (before upper): {{}}\\n".format(list(metadata_df.columns)))
-    metadata_df.columns = metadata_df.columns.str.strip().str.upper()
-    with open(log_file, "a") as log:
-        log.write("Metadata columns (after upper): {{}}\\n".format(list(metadata_df.columns)))
-    # Build categorical set
-    if 'CATEGORICAL' in metadata_df.columns:
-        varname_col = 'VARIABLENAME' if 'VARIABLENAME' in metadata_df.columns else 'VARIABLE NAME'
-        for _, row in metadata_df.iterrows():
-            cat_val = str(row.get('CATEGORICAL', '')).strip().lower()
-            if cat_val and cat_val not in ['', 'nan', 'none', 'n/a']:
-                categorical_vars.add(str(row[varname_col]).strip())
-    with open(log_file, "a") as log:
-        log.write("Loaded metadata dictionary: {{}} rows, {{}} categorical vars\\n".format(len(metadata_df), len(categorical_vars)))
-        # Show first row to debug
-        if len(metadata_df) > 0:
-            log.write("First row sample: {{}}\\n\\n".format(dict(metadata_df.iloc[0])))
-except Exception as e:
-    with open(log_file, "a") as log:
-        log.write("Could not load metadata dictionary: {{}}\\n\\n".format(e))
+missing_codes_by_var = dictionary_missing_codes(metadata_df)
+if 'CATEGORICAL' in metadata_df.columns:
+    for _, row in metadata_df.iterrows():
+        cat_val = str(row.get('CATEGORICAL', '')).strip().lower()
+        if cat_val and cat_val not in ['', 'nan', 'none', 'n/a']:
+            categorical_vars.add(str(row['VARIABLENAME']).strip())
+with open(log_file, "a") as log:
+    log.write("Metadata columns: {{}}\\n".format(list(metadata_df.columns)))
+    log.write("Loaded metadata dictionary: {{}} rows, {{}} categorical vars\\n".format(len(metadata_df), len(categorical_vars)))
+    # Show first row to debug
+    if len(metadata_df) > 0:
+        log.write("First row sample: {{}}\\n\\n".format(dict(metadata_df.iloc[0])))
 
 def get_var_metadata(var_name, column):
     \"\"\"Get a metadata field from the metadata dictionary for a given variable name.\"\"\"
@@ -981,32 +954,37 @@ with open(log_file, "w") as log:
     log.write("Studies: {{}}\\n".format(list(studies.keys())))
 wlog("merge: starting - {{}} studies ({{}}), {{}} mapping file(s)".format(len(studies), ", ".join(studies), len(mappings)))
 
-# Preprocess: each study's data is read with the shared reader (CSV in any
-# encoding or separator, SPSS, zip) and handed to cohortpool as a plain UTF-8,
-# comma-separated CSV under /tmp, every value written exactly as read (SPSS:
-# codes, as SPSS displays them). Column names lose stray leading/trailing
-# spaces (e.g. "Record ID " vs "Record ID"), which would make cohortpool's exact
-# column lookup fail. A study whose patient_id is empty (no ID variable
-# identified for the cohort) is passed through as-is - resolving the patient key
-# is the merge algorithm's job.
+# Preprocess: each study's data and dictionary are read with the shared reader
+# (CSV in any encoding or separator, SPSS, zip). A problem with any of them, or a
+# file not uploaded yet, stops the merge with error-message.txt naming every
+# problem of every study at once; nothing is handed to cohortpool as uploaded.
+# Each study's data goes to cohortpool as a plain UTF-8, comma-separated CSV
+# under /tmp, every value written exactly as read (SPSS: codes, as SPSS displays
+# them). Column names lose stray leading/trailing spaces (e.g. "Record ID " vs
+# "Record ID"), which would make cohortpool's exact column lookup fail. A study
+# whose patient_id is empty (no ID variable identified for the cohort) is passed
+# on as it is - resolving the patient key is the merge algorithm's job.
+_problems = []
 for study_id, cfg in studies.items():
-    data_path = cfg["data"]
-    try:
-        _data, _info = load_table(data_path)
-        _data.columns = [str(col).strip() for col in _data.columns]
-        cleaned_path = os.path.join("/tmp", os.path.basename(data_path))
-        _data.to_csv(cleaned_path, index=False)
-        cfg["data"] = cleaned_path
-        with open(log_file, "a") as log:
-            log.write("{{}}: read as {{}}, {{}} rows x {{}} columns\\n".format(study_id, _info["format"], len(_data), len(_data.columns)))
-            for _note in _info["notes"]:
-                log.write("  {{}}\\n".format(_note))
-    except Exception as e:
-        with open(log_file, "a") as log:
-            log.write("Failed to prepare the data of {{}} (passed to cohortpool as uploaded): {{}}\\n".format(study_id, e))
+    _data, _info, _dictionary, _found = read_inputs(
+        data=cfg["data"], dictionary=cfg["dictionary"],
+        data_name="The data of " + study_id, dictionary_name="The data dictionary of " + study_id)
+    if _found:
+        _problems.extend(_found)
+        continue
+    _data.columns = [str(col).strip() for col in _data.columns]
+    cleaned_path = os.path.join("/tmp", os.path.basename(cfg["data"]))
+    _data.to_csv(cleaned_path, index=False)
+    cfg["data"] = cleaned_path
+    with open(log_file, "a") as log:
+        log.write("{{}}: read as {{}}, {{}} rows x {{}} columns\\n".format(study_id, _info["format"], len(_data), len(_data.columns)))
+        for _note in _info["notes"]:
+            log.write("  {{}}\\n".format(_note))
     if not cfg.get("patient_id"):
         with open(log_file, "a") as log:
             log.write("{{}}: no patient-ID column configured; left to the merge algorithm to resolve\\n".format(study_id))
+if _problems:
+    stop_run("\\n\\n".join(_problems))
 wlog("merge: input headers cleaned; inspecting the mapping files")
 
 # Stream cohortpool's log records live to the append-only /worker/logs file
@@ -1198,10 +1176,15 @@ def wlog(message):
         pass
 
 
+# The merge stops on a problem with a study's data or dictionary; this script
+# then stops too, with the merge's message (error-message.txt).
+stop_if_stopped("/input/{merge_node_name}", "{merge_node_name}")
+
 # Read the pooled dataset produced by the merge node (mounted under /input)
 wlog("merged-data-fragment: loading pooled_dataset.csv from the merge node")
 # Read as text: every value is written to the fragment exactly as the merge wrote it
-df, _ = load_table("/input/{merge_node_name}/pooled_dataset.csv")
+df, _info, _unused = read_or_stop(data="/input/{merge_node_name}/pooled_dataset.csv",
+                                  data_name="The pooled dataset of the merge")
 wlog("merged-data-fragment: loaded {{}} rows x {{}} columns; de-identifying".format(len(df), len(df.columns)))
 
 with open(log_file, "a") as log:
@@ -1430,11 +1413,17 @@ def is_id_column(name):
     return key in _ID_NAMES or key.endswith("patientid") or key.endswith("subjectid")
 
 
+# The merge stops on a problem with a study's data or dictionary; this script
+# then stops too, with the merge's message (error-message.txt). (In the
+# Development tab the merge node is not mounted, and this check does nothing.)
+stop_if_stopped("/input/{merge_node_name}", "{merge_node_name}")
+
 wlog("example-analysis: reading the merged dataset")
-# load_table reads every value as the text the file holds (nothing guessed into
-# floats); blanks become NaN here so that notna()/dropna() below count them, and
-# numbers are parsed where they are drawn (pd.to_numeric).
-df, _ = load_table(INPUT_PATH)
+# The shared reader reads every value as the text the file holds (nothing guessed
+# into floats); blanks become NaN here so that notna()/dropna() below count them,
+# and numbers are parsed where they are drawn (pd.to_numeric). A problem with the
+# file stops this script with error-message.txt.
+df, _info, _unused = read_or_stop(data=INPUT_PATH, data_name="The merged dataset")
 df = df.replace("", np.nan)
 wlog("example-analysis: loaded {{}} rows x {{}} columns; counting".format(len(df), len(df.columns)))
 
@@ -1736,6 +1725,9 @@ def wlog(message):
 
 merge_dir = "/input/{merge_node_name}"
 pooled_path = os.path.join(merge_dir, "pooled_dataset.csv")
+# The merge stops on a problem with a study's data or dictionary; this script
+# then stops too, with the merge's message (error-message.txt).
+stop_if_stopped(merge_dir, "{merge_node_name}")
 wlog("merged-data-overview: reading the pooled dataset from the merge node")
 
 with open(report_file, "w") as report:
@@ -1752,7 +1744,7 @@ with open(report_file, "w") as report:
     else:
         size_bytes = os.path.getsize(pooled_path)
         # Read as text (nothing guessed into floats); blanks become NaN for the counts
-        df, _ = load_table(pooled_path)
+        df, _info, _unused = read_or_stop(data=pooled_path, data_name="The pooled dataset of the merge")
         df = df.replace("", np.nan)
         wlog("merged-data-overview: pooled dataset loaded - {{}} rows x {{}} columns; computing completeness".format(len(df), len(df.columns)))
         report.write("File: pooled_dataset.csv ({{:.2f}} KB)\\n".format(size_bytes / 1024))

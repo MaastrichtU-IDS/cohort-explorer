@@ -59,11 +59,75 @@ def test_csv_semicolon_and_latin1(loader, tmp_path):
     assert any("not valid UTF-8" in n for n in info["notes"])
 
 
-def test_csv_short_rows_give_blanks(loader, tmp_path):
+def test_csv_separator_at_the_end_of_every_row(loader, tmp_path):
+    # pandas made the first column the index here and shifted every value one
+    # column to the left. Nothing is trimmed: the file is reported, with the cause.
     path = tmp_path / "cohort"
-    path.write_text("a,b,c\n1,2\n", encoding="utf-8")
+    path.write_text("id,age,sex\nA1,61,1,\nA2,72,2,\n", encoding="utf-8")
+    with pytest.raises(loader["StructureProblem"]) as err:
+        loader["load_table"](str(path))
+    assert err.value.problems == [
+        "The header has 3 columns, but 2 row(s) have a different number of values (rows are counted as in a "
+        "spreadsheet, the header being row 1): row 2 has 4 (the extra ones empty); row 3 has 4 (the extra ones "
+        "empty). These rows end with a separator after the last column, and the header line does not: remove the "
+        "separator(s) at the end of these rows, or give the extra column a name in the header."]
+
+
+@pytest.mark.parametrize("text, message", [
+    # A short row is not completed with blanks: a value holding a line break
+    # without quotes splits one row into two short ones.
+    ("id,note,age\nA1,line one\nline two,61\n", r"row 2 has 2; row 3 has 2\. A row with more values"),
+    ("id,age\nA1,61\nA2,7,2\nA3,80\nA4,6,5\n", r"2 row\(s\) have a different number of values .*: row 3 has 3; "
+                                               r"row 5 has 3\."),
+    # An empty last field does not make a row fit when the row is otherwise shifted:
+    # header id,weight,note and an unquoted decimal comma with an empty note.
+    ("id,weight,note\nA1,72,5,\nA2,80,ok\n", r"row 2 has 4 \(the extra ones empty\)"),
+    ("id,Age,x,age \nA1,61,0,62\n", r"'Age' \(column 2\) and 'age ' \(column 4\)"),
+    ("id,,age\nA1,x,61\nA2,,72\n", r"Column 2 has no name in the header but holds a value in 1 row"),
+    ('id,note\nA1,ok\nA2,"said "hi" twice"\n', r"Row 3 could not be read"),
+    ('id,note\nA1,"never closed\nA2,ok\n', r"Row 2 \(line 3 of the file\) could not be read"),
+    ("", r"The file is empty"),
+])
+def test_csv_that_does_not_fit_stops_the_reading(loader, tmp_path, text, message):
+    path = tmp_path / "cohort"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(loader["StructureProblem"], match=message):
+        loader["load_table"](str(path))
+
+
+def test_every_problem_of_a_file_comes_at_once(loader, tmp_path):
+    path = tmp_path / "cohort"
+    path.write_text("id,age,Age,\nA1,61,62,x\nA2,7\n", encoding="utf-8")
+    with pytest.raises(loader["StructureProblem"]) as err:
+        loader["load_table"](str(path))
+    assert [p.split(" ", 3)[:3] for p in err.value.problems] == [
+        ["The", "header", "names"], ["The", "header", "has"], ["Column", "4", "has"]]
+
+
+def test_csv_blank_lines_are_skipped_but_counted(loader, tmp_path):
+    path = tmp_path / "cohort"
+    path.write_text('id,note\nA1,"two\nlines"\n\nA2,x\n\n', encoding="utf-8")
+    df, info = loader["load_table"](str(path))
+    assert df.to_dict("list") == {"id": ["A1", "A2"], "note": ["two\nlines", "x"]}
+    assert [i + 2 for i in df.index] == [2, 4]      # the rows a spreadsheet shows
+    assert any("2 blank line(s)" in n for n in info["notes"])
+
+
+def test_csv_columns_with_neither_a_name_nor_a_value_are_left_out(loader, tmp_path):
+    # What Excel exports when a cell beside the data was ever formatted.
+    path = tmp_path / "cohort"
+    path.write_text("id,,age,\nA1,,61,\nA2,,72,\n", encoding="utf-8")
+    df, info = loader["load_table"](str(path))
+    assert df.to_dict("list") == {"id": ["A1", "A2"], "age": ["61", "72"]}
+    assert any("2 column(s) with neither a name" in n for n in info["notes"])
+
+
+def test_csv_long_cells(loader, tmp_path):
+    long_text = "word " * 50000                      # 250 KB, past the csv module's default limit
+    path = tmp_path / "cohort"
+    path.write_text(f'id,note\nA1,"{long_text}"\n', encoding="utf-8")
     df, _ = loader["load_table"](str(path))
-    assert df.to_dict("list") == {"a": ["1"], "b": ["2"], "c": [""]}
+    assert df["note"].tolist() == [long_text]
 
 
 # ---------------------------------------------------------------------------
@@ -268,3 +332,71 @@ def test_is_numeric_column(loader):
     assert loader["is_numeric_column"](["1", "2.5", "", "999"], ["999"])
     assert not loader["is_numeric_column"](["1", "n/a"])
     assert not loader["is_numeric_column"](["", ""])
+
+
+# ---------------------------------------------------------------------------
+# The dictionary, and how a script stops
+# ---------------------------------------------------------------------------
+
+def test_check_dictionary_finds_columns_by_name(loader):
+    # The upload's spellings, in any order and case; rows with no value are left out.
+    raw = pd.DataFrame({"Missing": ["999", "", ""], "Var Type": ["INT", "", "STR"],
+                        "variable name": ["age", "", "sex"], "VARIABLELABEL": ["Age", "", "Sex"]})
+    d = loader["check_dictionary"](raw, ["AGE", "sex", "id"])
+    assert list(d.columns) == ["MISSING", "VARTYPE", "VARIABLENAME", "VARIABLELABEL"]
+    assert d["VARIABLENAME"].tolist() == ["age", "sex"]
+
+
+def test_check_dictionary_names_every_problem(loader):
+    raw = pd.DataFrame({"VARIABLENAME": ["age", "", "Age ", "bmi"], "VARTYPE": ["INT", "INT", "INT", "FLOAT"],
+                        "VARIABLELABEL": ["Age", "Weight", "Age again", "BMI"]})
+    with pytest.raises(loader["StructureProblem"]) as err:
+        loader["check_dictionary"](raw, ["id", "weight"])
+    assert err.value.problems == [
+        "1 row(s) hold values but no variable name: row(s) 3.",
+        "1 variable name(s) are used more than once (names are compared without case and surrounding spaces): "
+        "'age' (rows 2, 4).",
+        "None of its 2 variable names is a column of the data file, which has 2 columns: it may be the dictionary "
+        "of another cohort, or the data file another cohort's."]
+    with pytest.raises(loader["StructureProblem"], match=r"VARIABLELABEL, VARTYPE are missing"):
+        loader["check_dictionary"](pd.DataFrame({"Variable Name": ["age"]}))
+
+
+def test_read_inputs_reports_both_files_together(loader, tmp_path):
+    data = tmp_path / "cohort"
+    data.write_text("id,age\nA1,61,9\n", encoding="utf-8")
+    dictionary = tmp_path / "cohort_metadata_dictionary"
+    dictionary.write_text("VARIABLENAME,VARTYPE\nage,INT\n", encoding="utf-8")
+    _d, _i, _dic, problems = loader["read_inputs"](data=str(data), dictionary=str(dictionary))
+    assert len(problems) == 2
+    assert problems[0].startswith(f"The data file ({data}) cannot be read as the scripts expect:\n- The header has 2")
+    assert problems[1].startswith(f"The data dictionary ({dictionary}) does not have the structure the scripts "
+                                  "expect:\n- The column(s) VARIABLELABEL are missing")
+    _d, _i, _dic, problems = loader["read_inputs"](data=str(tmp_path / "absent"), hint="Select it on the right.")
+    assert problems == [f"The data file ({tmp_path / 'absent'}) is not in this clean room: it has not been "
+                        "uploaded yet. Select it on the right."]
+
+
+def test_stop_run_writes_the_message_and_ends_normally(loader, tmp_path):
+    with pytest.raises(SystemExit) as stop:
+        loader["stop_run"]("The data file has a problem.", output_dir=str(tmp_path))
+    assert stop.value.code == 0                       # a normal end, not an error the platform intercepts
+    assert (tmp_path / "error-message.txt").read_text(encoding="utf-8") == (
+        "THE SCRIPT STOPPED WITHOUT COMPUTING ITS RESULTS.\n\nThe data file has a problem.\n")
+
+
+def test_a_stop_is_passed_down_the_chain(loader, tmp_path):
+    upstream, here = tmp_path / "c2_save_to_json", tmp_path / "output"
+    upstream.mkdir()
+    loader["stop_if_stopped"](str(upstream), "c2_save_to_json", output_dir=str(here))   # nothing to pass on
+    with pytest.raises(SystemExit):
+        loader["stop_run"]("Row 3 has 5 values.", output_dir=str(upstream))
+    with pytest.raises(SystemExit):
+        loader["stop_if_stopped"](str(upstream), "c2_save_to_json", output_dir=str(here))
+    assert (here / "error-message.txt").read_text(encoding="utf-8") == (
+        "THE SCRIPT STOPPED WITHOUT COMPUTING ITS RESULTS.\n\nThis script needs the results of the node "
+        "c2_save_to_json, which stopped. Its message:\n\nRow 3 has 5 values.\n")
+    # A file that a stopped node should have made (an airlock fragment) says why it is not there.
+    _d, _i, _dic, problems = loader["read_inputs"](data=str(upstream / "dataset.csv"), data_name="The airlock sample")
+    assert problems == [f"The airlock sample ({upstream / 'dataset.csv'}) was not made: the node that makes it "
+                        "stopped. Its message:\n\nRow 3 has 5 values."]

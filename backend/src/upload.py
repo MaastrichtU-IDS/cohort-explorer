@@ -2362,6 +2362,9 @@ async def post_create_provision_dcr(
             excluded_data_owners=parsed_excluded_data_owners,
             stratifier_config=parsed_stratifier_config,
         )
+    except HTTPException:
+        # Already says what is wrong (e.g. a dictionary the room's scripts could not use).
+        raise
     except Exception as e:
         raise HTTPException(
             status_code=422,

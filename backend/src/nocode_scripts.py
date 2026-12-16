@@ -273,12 +273,24 @@ def load_missing_codes(dict_path):
         return {}
 
 
-def load_data(path):
-    df, info = load_table(path)
-    for note in info["notes"]:
-        log("%s: %s" % (os.path.basename(path), note))
-    log("%s: read as %s, %d rows x %d columns" % (os.path.basename(path), info["format"], df.shape[0], df.shape[1]))
-    return df
+def load_all_data(cohorts):
+    """{cohort: its data, every value as text}. A problem with any cohort's data
+    file, or a file not uploaded yet, stops the script (error-message.txt) naming
+    every problem of every cohort at once."""
+    frames, problems = {}, []
+    for c in cohorts:
+        path = "/input/" + NODES[c]["data"]
+        df, info, _unused, found = read_inputs(data=path, data_name="The data of " + c)
+        if found:
+            problems.extend(found)
+            continue
+        for note in info["notes"]:
+            log("%s: %s" % (os.path.basename(path), note))
+        log("%s: read as %s, %d rows x %d columns" % (os.path.basename(path), info["format"], df.shape[0], df.shape[1]))
+        frames[c] = df
+    if problems:
+        stop_run("\n\n".join(problems))
+    return frames
 
 
 def find_column(df, name):
@@ -344,7 +356,7 @@ def prepare_column(df, hv, cohort, missing):
 LOAD_SINGLE = r'''
 # ---- data (single cohort) ----------------------------------------------------
 COHORT = COHORTS[0]
-_raw = load_data("/input/" + NODES[COHORT]["data"])
+_raw = load_all_data([COHORT])[COHORT]
 _missing = load_missing_codes("/input/" + NODES[COHORT]["dictionary"]) if NODES[COHORT].get("dictionary") else {}
 data = pd.DataFrame(index=_raw.index)
 data["cohort"] = COHORT
@@ -357,8 +369,9 @@ log("%s: %d rows loaded; columns prepared: %s" % (COHORT, len(data), list(HVARS.
 LOAD_MULTI = r'''
 # ---- data (harmonized across cohorts) ----------------------------------------
 frames = []
+_all_raw = load_all_data(COHORTS)
 for _c in COHORTS:
-    _raw = load_data("/input/" + NODES[_c]["data"])
+    _raw = _all_raw[_c]
     _missing = load_missing_codes("/input/" + NODES[_c]["dictionary"]) if NODES[_c].get("dictionary") else {}
     _out = pd.DataFrame(index=_raw.index)
     _out["cohort"] = _c

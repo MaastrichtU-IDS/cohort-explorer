@@ -21,7 +21,6 @@ from decentriq_platform.analytics import (
     PythonEnvironmentComputeNodeDefinition,
     ProxyConfiguration,
     RComputeNodeDefinition,
-    TableDataNodeDefinition,
     RawDataNodeDefinition
 )
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
@@ -210,6 +209,40 @@ def identify_cohort_meta_schema(cohort):
         print(f"Error identifying metadata schema for cohort {cohort.cohort_id}: {str(e)}. Using schema1 as default.")
         return metadatadict_cols_schema1
 
+def dictionary_structure_problem(path: str) -> str | None:
+    """What the clean-room scripts would stop on in this dictionary file, as the
+    lines of their message, or None when they can use it. The same reader and
+    check as inside the rooms (dcr_table_loader.load_table, check_dictionary),
+    so that a room is not created only to stop on its dictionary."""
+    from src.dcr_table_loader import StructureProblem, check_dictionary, load_table
+
+    try:
+        dictionary, _info = load_table(path)
+        check_dictionary(dictionary)
+    except StructureProblem as e:
+        return "\n".join("- " + p for p in e.problems)
+    return None
+
+
+def compute_room_dictionary_problems(cohort_ids: list[str]) -> list[str]:
+    """For a compute room: per cohort, what its scripts would stop on in the
+    dictionary the room is given (the cohort folder's latest one), or that
+    there is none to give."""
+    from src.upload import get_latest_datadictionary
+
+    problems = []
+    for cohort_id in cohort_ids:
+        path = get_latest_datadictionary(os.path.join(settings.cohort_folder, cohort_id))
+        if not path or not os.path.exists(path):
+            problems.append(f"{cohort_id}: there is no data dictionary on the server to give to the room.")
+            continue
+        problem = dictionary_structure_problem(path)
+        if problem:
+            problems.append(f"{cohort_id}: its data dictionary ({os.path.basename(path)}) does not have the "
+                            f"structure the clean-room scripts expect.\n{problem}")
+    return problems
+
+
 # https://docs.decentriq.com/sdk/python-getting-started
 def create_provision_dcr(
     user: Any,
@@ -266,27 +299,26 @@ def create_provision_dcr(
         RawDataNodeDefinition(name=data_node_id, is_required=True)
     )
 
-    #looking at the uploaded file's header to decide which schema to use:
-    metadata_file_to_upload = cohort.metadata_filepath 
+    metadata_file_to_upload = cohort.metadata_filepath
     if not metadata_file_to_upload or not os.path.exists(metadata_file_to_upload):
         raise FileNotFoundError(f"Physical metadata CSV file for cohort {cohort.cohort_id} not found at expected path: {metadata_file_to_upload or '[No path determined]'}")
+    # The room's scripts stop on a dictionary they cannot use; the same check
+    # runs here first, so that no room is created only to stop.
+    problem = dictionary_structure_problem(metadata_file_to_upload)
+    if problem:
+        raise HTTPException(status_code=422, detail=(
+            f"The data clean room for {cohort.cohort_id} was not created: its data dictionary "
+            f"({os.path.basename(metadata_file_to_upload)}) does not have the structure the clean-room "
+            f"scripts expect.\n{problem}"))
 
-    with open(metadata_file_to_upload, "rb") as data:
-        header = data.readline()
-        header = header.decode('utf-8')
-        print("header removed from the file: ", header, "number of columns: ", len(header.split(",")))
-
-    # if the header has at least as many columns as the second schema, use the second schema
-    if len(header.split(",")) >= len(metadatadict_cols_schema2):
-        metadatadict_cols = metadatadict_cols_schema2
-    else:
-        metadatadict_cols = metadatadict_cols_schema1
-
-
-    # Create data node for metadata dictionary file
+    # The dictionary is a file node, mounted as uploaded (header included) at
+    # /input/<cohort>-metadata and read by column NAME by the scripts (the shared
+    # reader, dcr_table_loader). It used to be a table node, whose columns took
+    # their names from a fixed schema by POSITION, so a dictionary with its
+    # columns in another order was read under the wrong names.
     metadata_node_id = f"{data_node_id}-metadata"
     builder.add_node_definition(
-        TableDataNodeDefinition(name=metadata_node_id, columns=metadatadict_cols, is_required=True)
+        RawDataNodeDefinition(name=metadata_node_id, is_required=True)
     )
 
     # Add scripts that perform EDA to get info about the dataset as a PNG image
@@ -400,20 +432,10 @@ def create_provision_dcr(
         if not metadata_file_to_upload or not os.path.exists(metadata_file_to_upload):
              raise FileNotFoundError(f"Physical metadata CSV file for cohort {cohort.cohort_id} not found at expected path: {metadata_file_to_upload or '[No path determined]'}")
 
+        # Uploaded as stored, header included: the scripts read the columns by name.
         t1 = time.time()
-        metadata_noheader_filepath = metadata_file_to_upload.split(".")[0] + "_noHeader.csv"
         with open(metadata_file_to_upload, "rb") as data:
-            header = data.readline()
-            print("header removed from the file: ", header.decode('utf-8'))
-            restfile = data.read()
-        with open( metadata_noheader_filepath, "wb") as data_noheader:
-            data_noheader.write(restfile)
-        os.sync()
-        logging.info(f"[TIMING] Preparing metadata file (removing header) took {time.time() - t1:.2f}s")
-        
-        t1 = time.time()
-        with open(metadata_noheader_filepath, "rb") as data_noheader:
-            metadata_node.upload_and_publish_dataset(data_noheader, key, f"{metadata_node_id}.csv")
+            metadata_node.upload_and_publish_dataset(data, key, f"{metadata_node_id}.csv")
         logging.info(f"[TIMING] Uploading and publishing metadata to DCR took {time.time() - t1:.2f}s")
         logging.info(f"[TIMING] Total metadata upload process took {time.time() - t0:.2f}s")
 
@@ -1530,7 +1552,16 @@ async def create_live_compute_dcr(
     """
     start_time = datetime.now()
     logging.info(f"Starting live compute DCR creation for user {user['email']} at {start_time}")
-    
+
+    # The room's scripts stop on a dictionary they cannot use, or one that was
+    # never uploaded: the same check runs here first, so that no room is created
+    # only to stop. (No-code rooms carry no dictionary node.)
+    if not nocode_analyses:
+        dictionary_problems = compute_room_dictionary_problems(list(cohorts_request.get("cohorts", {}).keys()))
+        if dictionary_problems:
+            raise HTTPException(status_code=422, detail="The data clean room was not created.\n\n"
+                                + "\n\n".join(dictionary_problems))
+
     # Step 1: Create the DCR definition (reuse existing logic)
     dcr_definition, dcr_title, participants, mapping_nodes, merge_warnings, nocode_node_names = await get_compute_dcr_definition(cohorts_request, user, client, include_shuffled_samples, additional_analysts, airlock_settings, dcr_name, excluded_data_owners, selected_mapping_files, include_mapping_upload_slot, research_question, merge_use_shuffled, nocode_analyses, include_merge_chain, include_r_packages_node, r_packages_proxy_liberal, merge_cohorts)
     
@@ -1993,6 +2024,13 @@ async def api_create_live_compute_dcr(
         return result
     except Exception as e:
         duration_ms = int((datetime.now() - publish_started_at).total_seconds() * 1000)
+        if isinstance(e, HTTPException):
+            # Already says what is wrong (e.g. a dictionary the room's scripts
+            # could not use): logged and passed on as it is.
+            log_dcr_event("dcr_publish_failed", user_email=user.get("email"), session_id=session_id,
+                          duration_ms=duration_ms, error_type="HTTPException", error_message=str(e.detail),
+                          cohorts=list(cohorts_request.get("cohorts", {}).keys()))
+            raise
         log_dcr_event(
             "dcr_publish_failed",
             user_email=user.get("email"),
