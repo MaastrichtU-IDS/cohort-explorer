@@ -18,6 +18,11 @@ converts nothing and decides nothing. A file must be a rectangle under its
 header: a row with more or fewer values than the header has columns, a column
 with values but no name, a name used twice or a quote left open is not worked
 around but reported (StructureProblem), every such problem of the file at once.
+So are a file that mixes two encodings, the files of a zip archive that do not
+name their columns alike, and numbers written with a decimal comma in a column
+the dictionary declares INT or FLOAT. A file in a format the scripts do not
+read (Excel, OpenDocument, Stata, SAS, Parquet, PDF, compressed, UTF-16, any
+binary file) or starting with Excel's "sep=" line is named, with what to upload.
 
 SPSS files are rendered the way SPSS displays them: numbers with the number of
 decimals of their display format, N formats with their leading zeros, and
@@ -38,6 +43,9 @@ Public functions:
     stop_run(message)             -> error-message.txt, printed, normal end of the script
     stop_if_stopped(folder, node) -> stops with an earlier node's error-message.txt
     check_dictionary(df, columns) -> the dictionary with its column names normalised
+    decimal_comma_problems(df, cols, info, codes) -> a sentence per column with 72,5-style numbers
+    is_patient_id(omop_id, concept_code), patient_id_variables(dictionary),
+    identifier_columns(df, dictionary), stop_if_identifier_unknown(df, cols, dictionary, what)
     load_table(path)              -> (DataFrame of str, info dict)
     load_data_as_text(path, notes) -> (DataFrame of str, notes)
     parse_numbers(tokens)         -> float Series (NaN where not a number)
@@ -172,6 +180,12 @@ def read_inputs(data=None, dictionary=None, data_name="The data file", dictionar
         except StructureProblem as e:
             problems.append(_tl_problems_under(
                 f"{dictionary_name} ({dictionary}) does not have the structure the scripts expect:", e))
+    if data_df is not None and dictionary_df is not None:
+        numbers = decimal_comma_problems(data_df, _tl_declared_numeric_columns(data_df, dictionary_df), data_info,
+                                         dictionary_missing_codes(dictionary_df))
+        if numbers:
+            problems.append(f"{data_name} ({data}) writes numbers in a way the scripts do not read:\n"
+                            + "\n".join("- " + p for p in numbers))
     return data_df, data_info, dictionary_df, problems
 
 
@@ -193,15 +207,65 @@ def read_or_stop(data=None, dictionary=None, data_name="The data file", dictiona
 _TL_DATA_EXTENSIONS = (".csv", ".tsv", ".txt", ".sav", ".zsav")
 
 
+_TL_SAVE_AS_CSV = "Save the sheet as CSV UTF-8 (in Excel: File > Save As > CSV UTF-8) and upload that file."
+
+
+def _tl_other_format(head, tail):
+    # (what the file is, what to do) for a file that is neither CSV text, SPSS
+    # nor zip, recognised by its first bytes (Parquet: also its last); None for text.
+    if head.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        return "text in UTF-32", "Save it as CSV UTF-8 and upload that file."
+    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return ("text in UTF-16 (as Excel's \"Unicode text\" export writes it)",
+                "Save it as CSV UTF-8 (in Excel: File > Save As > CSV UTF-8) and upload that file.")
+    if head.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+        return "an Excel workbook in the old .xls format (or another Microsoft Office document)", _TL_SAVE_AS_CSV
+    if head.startswith(b"<stata_dta>"):
+        return "a Stata data file (.dta)", "Export it from Stata as CSV (export delimited) and upload that file."
+    if head[:12] == b"\x00" * 12 and head[12:16] == b"\xc2\xea\x81\x60":
+        return "a SAS data file (.sas7bdat)", "Export it from SAS as CSV (PROC EXPORT) and upload that file."
+    if head.startswith(b"PAR1") and tail.endswith(b"PAR1"):
+        return "a Parquet file", "Export it as CSV UTF-8 and upload that file."
+    if head.startswith(b"%PDF"):
+        return "a PDF document", "Upload the data itself, as a CSV file (UTF-8) or an SPSS .sav file."
+    compressed = {b"\x1f\x8b": "a gzip-compressed file", b"7z\xbc\xaf\x27\x1c": "a 7-Zip archive",
+                  b"Rar!\x1a\x07": "a RAR archive"}
+    for magic, what in compressed.items():
+        if head.startswith(magic):
+            return what, "Upload the CSV or SPSS file itself, or a zip archive of it."
+    if head.startswith(b"BZh") and head[4:10] == b"1AY&SY":
+        return "a bzip2-compressed file", "Upload the CSV or SPSS file itself, or a zip archive of it."
+    if b"SPSS PORT FILE" in head[:1024]:
+        return "an SPSS portable file (.por)", "Open it in SPSS, save it as a .sav file and upload that file."
+    if b"\x00" in head:
+        return ("not a text file (it holds NUL bytes, as binary files and UTF-16 text without its byte-order "
+                "mark do)", "Upload the data as a CSV file (UTF-8) or an SPSS .sav file, or a zip archive of such "
+                "files.")
+    return None
+
+
 def _tl_kind(path):
     # Decided from the first bytes, never by trying parsers until one does not
-    # fail: a binary file can occasionally get through a CSV parser.
+    # fail: a binary file can occasionally get through a CSV parser. A file in a
+    # format the scripts do not read stops the reading, naming the format and
+    # what to upload instead.
     with open(path, "rb") as fh:
-        head = fh.read(4)
-    if head in (b"$FL2", b"$FL3"):
+        head = fh.read(4096)
+        try:
+            fh.seek(-4, 2)
+            tail = fh.read(4)
+        except OSError:
+            tail = b""
+    if head[:4] in (b"$FL2", b"$FL3"):
         return "spss"
-    if head[:2] == b"PK":
+    # The signature of a zip archive, not just "PK": a CSV may start with a column named PK_ID.
+    if head[:4] in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"):
         return "zip"
+    other = _tl_other_format(head, tail)
+    if other:
+        what, todo = other
+        raise StructureProblem(f"The file is {what}, which the clean-room scripts do not read. {todo}",
+                               _tl_os.path.basename(path))
     return "csv"
 
 
@@ -225,7 +289,7 @@ def _tl_count_outside_quotes(line, sep):
     return n
 
 
-def _tl_sniff_separator(path, enc):
+def _tl_sniff_separator(path, enc, base):
     # The separator the header (the first line that is not blank) uses most, outside quotes.
     line = ""
     with open(path, encoding=enc, newline="") as fh:
@@ -233,6 +297,12 @@ def _tl_sniff_separator(path, enc):
             if candidate.strip():
                 line = candidate
                 break
+    # Excel's separator hint ("sep=;") would be taken for the header: not worked around.
+    hint = line.rstrip("\r\n").strip('"')
+    if _tl_re.match(r"(?i)^sep=.?$", hint):
+        raise StructureProblem(f"The first line of the file, {hint.strip()}, is Excel's separator hint, not the "
+                               "header. Delete that line, so that the header is the first line, and upload the "
+                               "file again.", base)
     counts = {s: _tl_count_outside_quotes(line, s) for s in _TL_SEPARATORS}
     sep, best = ",", counts[","]
     for s in _TL_SEPARATORS[1:]:
@@ -365,6 +435,24 @@ def _tl_parse_csv(path, enc, sep, base):
     return df, notes
 
 
+def _tl_mixed_utf8_lines(path):
+    # The lines (of the file, from 1) that are not UTF-8 in a file whose other
+    # lines hold UTF-8 characters beyond ASCII, such as ü written as UTF-8: a file
+    # mixing two encodings. [] for a file with no UTF-8 character beyond ASCII,
+    # which is one in a single-byte encoding (Windows-1252) throughout.
+    bad, utf8_beyond_ascii = [], False
+    with open(path, "rb") as fh:
+        for number, line in enumerate(fh, start=1):
+            try:
+                text = line.decode("utf-8")
+            except UnicodeDecodeError:
+                bad.append(number)
+                continue
+            if not utf8_beyond_ascii and any(ord(ch) > 127 for ch in text):
+                utf8_beyond_ascii = True
+    return bad if utf8_beyond_ascii else []
+
+
 def _tl_read_csv(path, notes, info):
     # Every cell is the text between its separators: an empty cell arrives as ''
     # and "NA", "null", "007" or "9007199254740993" arrive exactly as written.
@@ -372,9 +460,23 @@ def _tl_read_csv(path, notes, info):
     base = _tl_os.path.basename(path)
     for enc in ("utf-8-sig", "cp1252", "latin-1"):
         try:
-            sep = _tl_sniff_separator(path, enc)
+            sep = _tl_sniff_separator(path, enc, base)
             df, parse_notes = _tl_parse_csv(path, enc, sep, base)
         except UnicodeDecodeError as e:
+            if enc == "utf-8-sig":
+                # Not UTF-8 throughout. A file in Windows-1252 throughout is read
+                # as such below; one that mixes the two encodings is not read at
+                # all, since either half would come out garbled (Zürich as ZÃ¼rich).
+                mixed = _tl_mixed_utf8_lines(path)
+                if mixed:
+                    listed = ", ".join(map(str, mixed[:20])) + (f" and {len(mixed) - 20} more" if len(mixed) > 20 else "")
+                    raise StructureProblem(
+                        f"The file mixes two encodings: it is UTF-8 text except on {len(mixed)} line(s) of the file "
+                        f"({listed}), whose characters beyond ASCII, such as accented letters, are in another "
+                        "encoding (such as Windows-1252), probably pasted or appended from another file. Read as "
+                        "one encoding, either those lines or all the others would come out garbled (Zürich as "
+                        "ZÃ¼rich). Correct the characters on those lines and save the file as UTF-8 (in Excel: "
+                        "CSV UTF-8).", base) from None
             decode_errors.append(f"{enc}: {str(e)[:160]}")
             continue
         info["encoding"] = "utf-8" if enc == "utf-8-sig" else enc
@@ -569,6 +671,27 @@ def _tl_render_spss_column(col, fmt, is_string):
     return out, int(values.map(rounded).sum()), int(values.map(bad).sum())
 
 
+def _tl_spss_problem(pyreadstat, path, error):
+    # What to tell the data owner when pyreadstat cannot read a .sav file. Its
+    # text in another encoding than the one the file declares is said as such
+    # (no other encoding is tried: that would be guessing); anything else is a
+    # damaged or incomplete file.
+    detail = f"{type(error).__name__}: {error}"
+    if any(word in str(error).lower() for word in ("encoding", "character set", "iconv")):
+        declared = None
+        try:
+            _df, meta = pyreadstat.read_sav(path, metadataonly=True)
+            declared = getattr(meta, "file_encoding", None)
+        except Exception:
+            pass
+        said = f"declares its text as {declared}" if declared else "declares an encoding for its text"
+        return (f"The SPSS file {said}, but some of its text (variable labels, value labels or string values) is "
+                f"in another encoding ({detail}). Open it in SPSS with Unicode mode on (Edit > Options > Language > "
+                "Unicode), save it again as .sav and upload that file.")
+    return (f"The file starts like an SPSS .sav file but could not be read ({detail}). It may be damaged or cut "
+            "short: save it again from SPSS and upload it again.")
+
+
 def _tl_read_spss(path, notes, info):
     base = _tl_os.path.basename(path)
     try:
@@ -587,8 +710,7 @@ def _tl_read_spss(path, notes, info):
         except TypeError:
             df, meta = pyreadstat.read_sav(path, user_missing=True, apply_value_formats=False)
     except Exception as e:
-        raise StructureProblem(f"The file starts like an SPSS file but could not be read as one "
-                               f"({type(e).__name__}: {e}).", base) from None
+        raise StructureProblem(_tl_spss_problem(pyreadstat, path, e), base) from None
     formats = dict(getattr(meta, "original_variable_types", None) or {})
     storage = dict(getattr(meta, "readstat_variable_types", None) or {})
     out = pd.DataFrame(index=df.index)
@@ -648,40 +770,90 @@ def _tl_read_one(path, notes, info):
     return _tl_read_csv(path, notes, info), "csv"
 
 
+def _tl_column_differences(first_file, first, name, names):
+    # How one file of an archive names its columns differently from the first file.
+    # Names are compared exactly as written: "Age" and "age" would be stacked into
+    # two columns, each blank in the other file's rows.
+    def key(s):
+        return s.strip().lower()
+
+    only_first, only_here = sorted(set(first) - set(names)), sorted(set(names) - set(first))
+    alike = [(a, b) for a in only_first for b in only_here if key(a) == key(b)]
+    missing = [a for a in only_first if all(key(a) != key(b) for b in only_here)]
+    extra = [b for b in only_here if all(key(b) != key(a) for a in only_first)]
+    parts = []
+    if alike:
+        parts.append("written differently: " + ", ".join(f"{a!r} in {first_file} is {b!r} here" for a, b in alike))
+    if missing:
+        parts.append("missing here: " + ", ".join(repr(a) for a in missing))
+    if extra:
+        parts.append(f"not in {first_file}: " + ", ".join(repr(b) for b in extra))
+    return (f"{name} does not name its columns as {first_file} does ({'; '.join(parts)}). The files of an archive "
+            "are stacked under one header, so they must name their columns exactly alike (in any order).")
+
+
+def _tl_office_document(zf):
+    # (what the file is, what to do) for an office document, which is a zip archive
+    # inside (.xlsx, .ods, .docx); None for an archive of files.
+    names = set(zf.namelist())
+    if "xl/workbook.xml" in names:
+        return "an Excel workbook (.xlsx)", _TL_SAVE_AS_CSV
+    mimetype = zf.read("mimetype")[:100] if "mimetype" in names else b""
+    if mimetype.startswith(b"application/vnd.oasis.opendocument.spreadsheet"):
+        return ("an OpenDocument spreadsheet (.ods)",
+                "Save the sheet as CSV, with UTF-8 as its character set, and upload that file.")
+    if "word/document.xml" in names or mimetype.startswith(b"application/vnd.oasis.opendocument"):
+        return "a text document", "Upload the data itself, as a CSV file (UTF-8) or an SPSS .sav file."
+    return None
+
+
 def _tl_read_zip(path, notes, info):
     base = _tl_os.path.basename(path)
     with _tl_tempfile.TemporaryDirectory() as tmpdir:
         try:
             with _tl_zipfile.ZipFile(path, "r") as zf:
+                office = _tl_office_document(zf)
+                if office:
+                    raise StructureProblem(f"The file is {office[0]}, which the clean-room scripts do not read. "
+                                           f"{office[1]}", base)
                 zf.extractall(tmpdir)
         except (_tl_zipfile.BadZipFile, RuntimeError, NotImplementedError) as e:
             # RuntimeError: a password; NotImplementedError: a compression method zipfile lacks.
             raise StructureProblem(f"The file starts like a zip archive but could not be unpacked "
                                    f"({type(e).__name__}: {e}).", base) from None
-        data_files = []
+        data_files, other_files = [], []
         for root, _dirs, files in _tl_os.walk(tmpdir):
             if "__MACOSX" in root.split(_tl_os.sep):
                 continue
             for fn in files:
                 if not fn.startswith(".") and fn.lower().endswith(_TL_DATA_EXTENSIONS):
                     data_files.append(_tl_os.path.join(root, fn))
+                elif not fn.startswith("."):
+                    other_files.append(_tl_os.path.relpath(_tl_os.path.join(root, fn), tmpdir))
         if not data_files:
-            raise StructureProblem("The zip archive holds no CSV or SPSS file (.csv, .tsv, .txt, .sav, .zsav).",
-                                   base)
+            held = sorted(other_files)
+            listed = (": it holds " + ", ".join(held[:10]) + (f" and {len(held) - 10} more" if len(held) > 10 else "")
+                      if held else ": it is empty")
+            raise StructureProblem(f"The zip archive holds no CSV or SPSS file (.csv, .tsv, .txt, .sav, .zsav){listed}. "
+                                   "Put the data in it as CSV (UTF-8) or SPSS .sav files.", base)
         data_files = sorted(data_files)
-        frames, headers, first_file = [], None, None
+        # Every file is read, so that the problems of all of them come at once.
+        frames, problems, first, first_file = [], [], None, None
         for data_file in data_files:
-            d, _kind = _tl_read_one(data_file, notes, info)
-            cols = [str(c).strip().lower() for c in d.columns]
-            if headers is None:
-                headers, first_file = cols, _tl_os.path.basename(data_file)
-            elif set(cols) != set(headers):
-                raise StructureProblem(
-                    f"The files of the archive do not have the same columns: '{first_file}' and "
-                    f"'{_tl_os.path.basename(data_file)}'. Columns only in the first: "
-                    f"{sorted(set(headers) - set(cols))}. Columns only in the second: {sorted(set(cols) - set(headers))}.",
-                    base)
+            name = _tl_os.path.relpath(data_file, tmpdir)
+            try:
+                d, _kind = _tl_read_one(data_file, notes, info)
+            except StructureProblem as e:
+                problems += [f"{name}: {p}" for p in e.problems]
+                continue
+            names = [str(c) for c in d.columns]
+            if first is None:
+                first, first_file = names, name
+            elif set(names) != set(first):
+                problems.append(_tl_column_differences(first_file, first, name, names))
             frames.append(d)
+        if problems:
+            raise StructureProblem(problems, base)
         info["files"] = [_tl_os.path.basename(f) for f in data_files]
         if len(frames) > 1:
             notes.append(f"{len(frames)} data files in the archive were stacked: {', '.join(info['files'])}.")
@@ -894,6 +1066,12 @@ def parse_dates(tokens):
                  "n_unparsed": n_present - int(out.notna().sum())}
 
 
+# A column that is neither all numbers nor all dates is categorical with this
+# many distinct values or fewer; with more it is decided by the share of values
+# that parse (float, date) or is free text.
+_TL_CATEGORICAL_MAX_DISTINCT = 13
+
+
 def infer_column_type(tokens):
     """The type the values themselves show, whatever the dictionary declares.
 
@@ -902,6 +1080,8 @@ def infer_column_type(tokens):
     and 'text', the vocabulary the profiling scripts use. info carries
     'looks_like_years' (all integers between 1800 and 2100: a year that a
     dictionary may declare as a date) and, for dates, the parse_dates info.
+    Integers are categorical with 9 distinct values or fewer; any other column
+    that is not all numbers or all dates with 13 or fewer.
     """
     txt = _tl_text(tokens)
     txt = txt[txt.notna() & (txt != "")]
@@ -926,7 +1106,7 @@ def infer_column_type(tokens):
     is_date = dates.notna()
     if bool(is_date.all()):
         return "date", info
-    if n_unique <= 20:
+    if n_unique <= _TL_CATEGORICAL_MAX_DISTINCT:
         return "categorical", info
     # Mixed content with many distinct values: decide by the share that parses,
     # so one stray "n/a" does not make a numeric column text, and a few numbers
@@ -965,6 +1145,10 @@ def canonical_token(value):
     try:
         d = _tl_decimal.Decimal(s)
     except _tl_decimal.InvalidOperation:
+        return s
+    if abs(d.adjusted()) > 30:
+        # Far beyond any code or measurement: compared as written (writing 1e5000
+        # out in full raises an error, and 1e999999999 would never finish).
         return s
     if d == d.to_integral_value():
         return str(int(d))
@@ -1100,6 +1284,128 @@ def check_dictionary(dictionary, data_columns=None):
     if problems:
         raise StructureProblem(problems)
     return d.reset_index(drop=True)
+
+
+# A number written with a decimal comma: 72,5 and 1.234,5 (dots grouping the
+# thousands), or 1,234 (a comma grouping the thousands): no plain number either way.
+_TL_DECIMAL_COMMA_RE = r"^[+-]?(?:\d+|\d{1,3}(?:\.\d{3})+),\d+$"
+_TL_DECIMAL_POINT_RE = r"^[+-]?\d*\.\d+(?:[eE][+-]?\d+)?$"
+
+
+def _tl_declared_numeric_columns(data, dictionary):
+    # The data columns of the variables a checked dictionary declares INT or FLOAT.
+    by_key = {str(c).strip().lower(): c for c in data.columns}
+    out = []
+    for name, vartype in zip(dictionary["VARIABLENAME"], dictionary["VARTYPE"]):
+        col = by_key.get(str(name).strip().lower())
+        if col is not None and str(vartype).strip().upper() in ("INT", "FLOAT") and col not in out:
+            out.append(col)
+    return out
+
+
+def decimal_comma_problems(data, columns, info=None, codes=None):
+    """One sentence per column of `columns` (columns declared numeric, by the
+    dictionary or a no-code spec) that holds a number written with a decimal
+    comma, all of its decimals or only some; [] when there is none.
+
+    The scripts read numbers with a decimal point only: such values would be
+    left out of the statistics and of the outlier capping of the airlock and
+    the shuffled sample, so a script stops on them (read_inputs). Blanks and
+    declared missing codes (`codes`: {column name, lower case: codes}) are not
+    looked at. Rows are spreadsheet rows (SPSS: case numbers); never values.
+    """
+    offset, unit = (1, "case") if (info or {}).get("format") == "spss" else (2, "row")
+    out = []
+    for col in columns:
+        tokens = present_tokens(data[col], (codes or {}).get(str(col).strip().lower(), []))
+        if not len(tokens):
+            continue
+        comma = tokens.str.match(_TL_DECIMAL_COMMA_RE).fillna(False).astype(bool)
+        if not comma.any():
+            continue
+        n_point = int(tokens.str.match(_TL_DECIMAL_POINT_RE).fillna(False).astype(bool).sum())
+        rows = [int(i) + offset for i in tokens.index[comma.to_numpy()]]
+        listed = ", ".join(map(str, rows[:20])) + (f" and {len(rows) - 20} more" if len(rows) > 20 else "")
+        if n_point:
+            out.append(f"{col} mixes decimal points ({n_point} values) and decimal commas ({len(rows)} values, "
+                       f"on {unit}(s) {listed}).")
+        else:
+            out.append(f"{col} writes its decimals with a comma ({len(rows)} values, on {unit}(s) {listed}).")
+    if out:
+        out.append("The scripts read numbers with a decimal point only (72.5, not 72,5), so these values would be "
+                   "left out of the statistics and of the outlier capping. Export the file with a decimal point and "
+                   "without thousands separators, or correct the values on the rows listed.")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# The participant identifier
+# ---------------------------------------------------------------------------
+
+# OMOP's patient identifier concepts, and the SNOMED code of "patient identifier".
+_TL_PATIENT_OMOP_IDS = ("4086934", "40757164")
+_TL_PATIENT_CODES = ("184107009",) + _TL_PATIENT_OMOP_IDS
+# Column names that look like a participant identifier's, compared without case
+# and separators ("Patient ID", "patient_id" and "PATIENTID" are one).
+_TL_ID_NAMES = {"id", "pid", "patientid", "patientno", "patientnr", "patientnumber", "patientcode", "recordid",
+                "recordno", "subjectid", "subjectno", "usubjid", "studysubjectid", "caseid", "participantid"}
+
+
+def is_patient_id(omop_id="", concept_code=""):
+    """Whether a variable is the participant identifier, from its VARIABLE OMOP ID
+    and VARIABLE CONCEPT CODE: the one rule of every clean-room script and of the
+    explorer. OMOP ID 4086934 or 40757164, or a concept code 184107009 (SNOMED),
+    4086934 or 40757164, with any prefix (snomed:, omop:) or none. Codes compare
+    exactly, as numbers ("4086934.0" is 4086934), never as parts of a longer
+    code (14086934 is not 4086934)."""
+    if canonical_token(omop_id) in _TL_PATIENT_OMOP_IDS:
+        return True
+    for code in _tl_re.split(r"[|;,\s]+", str(concept_code if concept_code is not None else "").strip()):
+        if canonical_token(code.split(":")[-1]) in _TL_PATIENT_CODES:
+            return True
+    return False
+
+
+def patient_id_variables(dictionary):
+    """The names, as written, of the variables a checked dictionary (check_dictionary) marks as the participant identifier."""
+    blank = [""] * len(dictionary)
+    omop = dictionary["VARIABLE OMOP ID"] if "VARIABLE OMOP ID" in dictionary.columns else blank
+    code = dictionary["VARIABLE CONCEPT CODE"] if "VARIABLE CONCEPT CODE" in dictionary.columns else blank
+    return [str(n).strip() for n, o, c in zip(dictionary["VARIABLENAME"], omop, code) if is_patient_id(o, c)]
+
+
+def identifier_columns(data, dictionary):
+    """The columns of `data` that the dictionary marks as the participant identifier (matched without case and spaces)."""
+    marked = {n.lower() for n in patient_id_variables(dictionary)}
+    return [c for c in data.columns if str(c).strip().lower() in marked]
+
+
+def looks_like_id_column(name):
+    """Whether a column's name looks like a participant identifier's (id, patient_id, Subject ID, ...)."""
+    key = _tl_re.sub(r"[^a-z0-9]+", "", str(name).strip().lower())
+    return key in _TL_ID_NAMES or key.endswith("patientid") or key.endswith("subjectid")
+
+
+def stop_if_identifier_unknown(data, id_columns, dictionary, what):
+    """Stop the script (stop_run) when no participant identifier column is known
+    (`id_columns` empty) but a column's name looks like one: `what` (an airlock
+    or shuffled sample) is shared with people who are not the data owners, so
+    it is not made without knowing which column to leave out."""
+    if id_columns:
+        return
+    lookalikes = [str(c) for c in data.columns if looks_like_id_column(c)]
+    if not lookalikes:
+        return
+    marked = patient_id_variables(dictionary) if dictionary is not None else []
+    if marked:
+        first = (f"The data dictionary marks {', '.join(marked)} as the participant identifier, but the data has no "
+                 "column of that name")
+    else:
+        first = "No variable of the data dictionary is marked as the participant identifier"
+    stop_run(f"{first}, and these columns of the data look like one: {', '.join(lookalikes)}. {what} is shared with "
+             "people who are not the data owners, so it is not made without knowing which column to leave out. Mark "
+             "the identifier in the cohort's data dictionary (VARIABLE OMOP ID 4086934, or VARIABLE CONCEPT CODE "
+             "snomed:184107009), give the corrected dictionary to this clean room, and run this script again.")
 
 
 def missing_code_mask(values, codes):

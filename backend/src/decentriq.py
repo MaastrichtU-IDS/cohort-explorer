@@ -501,26 +501,17 @@ def pandas_script_merge_cohorts(merged_cohorts: dict[str, list[str]], all_cohort
 
 
 def find_patient_id_variable(cohort_id: str) -> str | None:
-    """Find the patient ID variable in a cohort using SNOMED code (preferred) or OMOP ID (fallback).
-
-    Searches for:
-    1. SNOMED code snomed:184107009 (preferred) - checks concept_code field
-    2. OMOP ID 4086934 or 40757164 - checks omop_id field
-    3. OMOP concept code omop:4086934 / omop:40757164 (last fallback) - checks concept_code field
-
-    Args:
-        cohort_id: The ID of the cohort to search in
-        
-    Returns:
-        The variable name if found, None otherwise
+    """The cohort's participant identifier variable, by the rule of the clean-room
+    scripts (dcr_table_loader.is_patient_id): VARIABLE OMOP ID 4086934 or 40757164,
+    or a concept code 184107009 (SNOMED), 4086934 or 40757164 with any prefix,
+    matched exactly, never as part of a longer code. The first such variable of
+    the dictionary (a warning names the others); None when there is none or the
+    cohort is not in the cache.
     """
     import time
+    from src.dcr_table_loader import is_patient_id
     start_time = time.time()
-    
-    # Patient ID identifiers (in order of preference)
-    SNOMED_PATIENT_ID = "snomed:184107009"
-    OMOP_PATIENT_IDS = ("4086934", "40757164")
-    
+
     try:
         from src.cohort_cache import get_cohorts_from_cache
         from src.config import settings
@@ -548,44 +539,19 @@ def find_patient_id_variable(cohort_id: str) -> str | None:
             omop = getattr(variable, 'omop_id', None)
             sample_codes.append(f"{var_name}=(code={code}, omop={omop})")
         logging.info(f"Searching for patient ID in cohort {cohort_id}. Sample codes: {sample_codes}")
-        
-        # First pass: look for SNOMED code (preferred)
-        for var_name, variable in cohort.variables.items():
-            concept_code = getattr(variable, 'concept_code', None)
-            if concept_code:
-                concept_code_str = str(concept_code).strip().lower()
-                if SNOMED_PATIENT_ID.lower() in concept_code_str or "184107009" in concept_code_str:
-                    elapsed = time.time() - start_time
-                    logging.info(f"Found patient ID variable '{var_name}' with SNOMED code {concept_code} in cohort {cohort_id} (took {elapsed:.3f}s)")
-                    return var_name
-        
-        # Second pass: look for OMOP ID (fallback)
-        for var_name, variable in cohort.variables.items():
-            omop_id = getattr(variable, 'omop_id', None)
-            if omop_id:
-                omop_id_str = str(omop_id).strip()
-                if any(omop_id_str == pid or pid in omop_id_str for pid in OMOP_PATIENT_IDS):
-                    elapsed = time.time() - start_time
-                    logging.info(f"Found patient ID variable '{var_name}' with OMOP ID {omop_id} in cohort {cohort_id} (took {elapsed:.3f}s)")
-                    return var_name
 
-        # Third pass (last fallback): the OMOP patient-id concept written into
-        # the concept_code field itself (e.g. "omop:4086934"), for variables
-        # mapped to the OMOP concept without a SNOMED code or omop_id.
-        for var_name, variable in cohort.variables.items():
-            concept_code = getattr(variable, 'concept_code', None)
-            if concept_code:
-                cc = str(concept_code).strip().lower()
-                if cc.endswith('.0'):
-                    cc = cc[:-2]
-                if any(cc == pid or cc == f"omop:{pid}" for pid in OMOP_PATIENT_IDS):
-                    elapsed = time.time() - start_time
-                    logging.info(f"Found patient ID variable '{var_name}' with OMOP concept code {concept_code} in cohort {cohort_id} (took {elapsed:.3f}s)")
-                    return var_name
-
+        marked = [var_name for var_name, variable in cohort.variables.items()
+                  if is_patient_id(getattr(variable, 'omop_id', None) or "",
+                                   getattr(variable, 'concept_code', None) or "")]
         elapsed = time.time() - start_time
-        logging.info(f"No patient ID variable found in cohort {cohort_id} (took {elapsed:.3f}s)")
-        return None
+        if not marked:
+            logging.info(f"No patient ID variable found in cohort {cohort_id} (took {elapsed:.3f}s)")
+            return None
+        if len(marked) > 1:
+            logging.warning(f"Cohort {cohort_id}: several variables are marked as the participant identifier "
+                            f"({', '.join(marked)}); using {marked[0]}")
+        logging.info(f"Found patient ID variable '{marked[0]}' in cohort {cohort_id} (took {elapsed:.3f}s)")
+        return marked[0]
         
     except Exception as e:
         elapsed = time.time() - start_time
@@ -679,7 +645,7 @@ def remove_id_column_from_shuffled_csv(csv_file_path: str, cohort_id: str) -> bo
             # Find the ID column index (case-insensitive match)
             id_variable_lower = id_variable_name.lower()
             for idx, col_name in enumerate(header):
-                if col_name.lower() == id_variable_lower:
+                if col_name.strip().lower() == id_variable_lower.strip():
                     id_column_index = idx
                     logging.info(f"Found ID column '{col_name}' at index {idx} in shuffled CSV")
                     break
@@ -2390,6 +2356,12 @@ def run_shuffle_get_output(dcr_id: str, user: Any = Depends(get_current_user)):
     # Extract results to the same folder as C3 output
     os.makedirs(storage_dir, mode=0o777, exist_ok=True)
     result.extractall(str(storage_dir))
+    # A second check after the clean room's own: the sample is uploaded into
+    # compute rooms, where analysts read it, so the participant identifier column
+    # (find_patient_id_variable, the clean room's rule) must not be in it.
+    if remove_id_column_from_shuffled_csv(os.path.join(storage_dir, "shuffled_sample.csv"), cohort_id):
+        logging.warning(f"The shuffled sample of {cohort_id} still held the participant identifier column; "
+                        f"it was removed on the server.")
     os.sync()
 
     # The cohort card shows when the shuffled sample was generated (read from

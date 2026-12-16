@@ -81,8 +81,6 @@ _QC_OUTLIER_IQRS = 10.0
 _QC_DETACHED_LOG_IQRS = 5.0
 # Fewest values for the quartiles to mean anything (as on the page).
 _QC_MIN_OBSERVATIONS = 8
-_QC_PATIENT_OMOP_IDS = ("4086934", "40757164")
-_QC_PATIENT_CONCEPT_CODE = "184107009"
 _QC_FITS = {"int": ("int", "float", "categorical"), "float": ("int", "float", "categorical"),
             "str": ("categorical", "text"), "datetime": ("date",)}
 
@@ -185,15 +183,9 @@ def _qc_date_shape(token):
 
 
 def _qc_is_patient_id(row):
-    omop = _qc_dictionary_value(row, "VARIABLE OMOP ID")
-    if omop.endswith(".0"):
-        omop = omop[:-2]
-    if omop in _QC_PATIENT_OMOP_IDS:
-        return True
-    code = _qc_dictionary_value(row, "VARIABLE CONCEPT CODE").lower()
-    if code.endswith(".0"):
-        code = code[:-2]
-    return code.split(":")[-1] in (_QC_PATIENT_CONCEPT_CODE, *_QC_PATIENT_OMOP_IDS)
+    # The rule of every clean-room script (the loader's is_patient_id).
+    return is_patient_id(_qc_dictionary_value(row, "VARIABLE OMOP ID"),
+                         _qc_dictionary_value(row, "VARIABLE CONCEPT CODE"))
 
 
 def _qc_dictionary_is_wide(dictionary):

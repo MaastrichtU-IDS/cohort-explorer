@@ -2469,6 +2469,12 @@ def check_cohorts_sheet(filepath: str) -> dict[str, Any]:
                 problems.append(f"Row {line} has no study name but has text in {shown}. Add the study name, "
                                 f"or clear the row.")
             continue
+        # The study name is the cohort's ID: it names the cohort's folders and its
+        # data clean-room nodes, and the clean-room scripts' paths are built from it.
+        if re.search(r"\s", name):
+            problems.append(f'Row {line}: the study name "{name}" contains a space. A study name is the cohort\'s '
+                            f"ID, used in file paths and data clean-room node names, so it cannot contain spaces; "
+                            f"use - or _ instead.")
         # Two names that only differ in case or spacing are one study in the graph.
         seen.setdefault(normalize_text(name) or name.lower(), []).append((line, name))
         for col in _EMAIL_COLUMNS:

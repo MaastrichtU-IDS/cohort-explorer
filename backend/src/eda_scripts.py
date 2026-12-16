@@ -20,63 +20,24 @@ _QUALITY_CHECKS = _Path(__file__).with_name("dcr_quality_checks.py").read_text(e
 #   coded_missing  - matches a missing code declared in the data dictionary
 #   invalid        - a value is present but does not fit the expected type
 _SHARED_HELPERS = _TABLE_LOADER + '''
-import math as _math
 import re as _re
 
-def _norm_token(v):
-    # Normalise a raw cell/dictionary token so that "999", "999.0" and 999.0
-    # all compare equal. Non-numeric tokens compare case-insensitively.
-    if v is None:
-        return ''
-    try:
-        if pd.isna(v):
-            return ''
-    except Exception:
-        pass
-    s = str(v).strip()
-    if s == '':
-        return ''
-    try:
-        f = float(s)
-        if _math.isnan(f) or _math.isinf(f):
-            return s.upper()
-        if f == int(f):
-            return str(int(f))
-        return '%.10g' % f
-    except Exception:
-        return s.upper()
-
-def _canon_value_token(v):
-    # Categorical codes are often written as "1.0" by exporters. The dictionary
-    # declares them as "1", so canonicalise numeric-looking tokens; leave text
-    # values untouched.
-    s = str(v).strip()
-    if s == '':
-        return s
-    try:
-        f = float(s)
-        if _math.isnan(f) or _math.isinf(f):
-            return s
-        if f == int(f):
-            return str(int(f))
-        return '%.10g' % f
-    except Exception:
-        return s
-
-# Missing codes are parsed by the shared reader (parse_missing_codes), so every
-# clean-room script reads a MISSING cell the same way.
+# Missing codes are parsed by the shared reader (parse_missing_codes) and codes
+# are compared by its canonical_token, as in every other clean-room script (the
+# quality checks, the analysis and no-code scripts): "999", "999.0" and "999.00"
+# are one code, exactly, without a detour through floats; text compares without
+# case. So the completeness counts here and in the quality report agree.
 _parse_missing_codes = parse_missing_codes
+
+def _code_key(value):
+    return canonical_token(value).lower()
 
 def candidate_tokens(raw, missing_codes):
     # Tokens that are neither blank nor a declared missing code, i.e. the values
     # that should be used when inferring a variable's type.
     txt = raw.astype('string').str.strip()
     empty_mask = txt.isna() | (txt == '')
-    if missing_codes:
-        norm_codes = set(_norm_token(c) for c in missing_codes)
-        coded_mask = (~empty_mask) & txt.map(_norm_token).isin(norm_codes)
-    else:
-        coded_mask = pd.Series(False, index=raw.index)
+    coded_mask = (~empty_mask) & missing_code_mask(txt, missing_codes)
     return txt[(~empty_mask) & (~coded_mask)]
 
 def classify_series(raw, missing_codes, typ):
@@ -84,18 +45,19 @@ def classify_series(raw, missing_codes, typ):
     n_rows = int(len(raw))
     txt = raw.astype('string').str.strip()
     empty_mask = txt.isna() | (txt == '')
-    norm = txt.map(_norm_token)
+    coded_mask = (~empty_mask) & missing_code_mask(txt, missing_codes)
 
+    # Cells per declared code; codes spelled alike ("999", "999.0") count once,
+    # under their first spelling.
     by_code = {}
-    norm_to_code = {}
-    for c in (missing_codes or []):
-        norm_to_code[_norm_token(c)] = c
-    if norm_to_code:
-        coded_mask = (~empty_mask) & norm.isin(list(norm_to_code.keys()))
-        for nc, orig in norm_to_code.items():
-            by_code[str(orig)] = int(((~empty_mask) & (norm == nc)).sum())
-    else:
-        coded_mask = pd.Series(False, index=raw.index)
+    if missing_codes:
+        cell_keys = txt.map({u: _code_key(u) for u in pd.unique(txt.dropna())})
+        seen = set()
+        for c in missing_codes:
+            k = _code_key(c)
+            if k and k not in seen:
+                seen.add(k)
+                by_code[str(c)] = int(((~empty_mask) & (cell_keys == k).fillna(False)).sum())
 
     rest_mask = (~empty_mask) & (~coded_mask)
     candidate = txt[rest_mask]
@@ -111,7 +73,8 @@ def classify_series(raw, missing_codes, typ):
         parsed, _date_info = parse_dates(candidate)
         valid = parsed.dropna()
     else:
-        valid = candidate.map(_canon_value_token).astype(object)
+        # Categories and text, one spelling per code ("1.0" and "1.00" are "1").
+        valid = candidate.map({u: canonical_token(u) for u in pd.unique(candidate)}).astype(object)
 
     n_empty = int(empty_mask.sum())
     n_coded = int(coded_mask.sum())
@@ -820,32 +783,16 @@ else:
 #vars_to_graph = ['age', 'ALCOOL', 'DATAECG', 'DATALAB', 'AATHORAX', 'AATHORAXDIM', 'ACE_AT_V1']
 # Patient/subject identifiers hold no analytical signal and must never be
 # profiled or charted. Every cohort names that column differently, so they are
-# recognised by their standardised concept instead of by name.
-_PATIENT_OMOP_IDS = ('4086934', '40757164')
-_PATIENT_CONCEPT_CODE = '184107009'
-
-def _is_patient_id(details):
-    omop_id = _meta_value(details, 'omop_id')
-    if omop_id.endswith('.0'):
-        omop_id = omop_id[:-2]
-    if omop_id in _PATIENT_OMOP_IDS:
-        return True
-    concept_code = _meta_value(details, 'concept_code').strip().lower()
-    if _PATIENT_CONCEPT_CODE in concept_code:
-        return True
-    # Last fallback: a patient-id OMOP concept written into the concept code
-    # itself (e.g. "omop:4086934"), when neither of the two checks above hit.
-    if concept_code.endswith('.0'):
-        concept_code = concept_code[:-2]
-    return any(concept_code == pid or concept_code == 'omop:' + pid for pid in _PATIENT_OMOP_IDS)
-
+# recognised by their standardised concept instead of by name: the variables the
+# dictionary marks as the participant identifier (is_patient_id, the rule of
+# every clean-room script).
 patient_id_cols = set()
-for _v in list(vars_details.columns):
-    if _is_patient_id(vars_details[_v]):
-        patient_id_cols.add(str(_v).strip().lower())
+for _v in patient_id_variables(metadata_dictionary):
+    patient_id_cols.add(_v.strip().lower())
+    if _v.strip().lower() in raw_data.columns:
         data_issues.append(
-            f"Variable {_v} is a patient identifier (SNOMED:{_PATIENT_CONCEPT_CODE} / "
-            f"OMOP {'/'.join(_PATIENT_OMOP_IDS)}); excluded from profiling."
+            f"Variable {_v} is the participant identifier (OMOP 4086934 or 40757164, or SNOMED 184107009); "
+            f"excluded from profiling."
         )
 
 vars_to_graph = list(vars_details.columns)
@@ -1456,7 +1403,7 @@ def _detect_stratifiers():
         if s['kind'] == 'categorical':
             mapping = vars_details[col].get('categories', None)
             mapping = mapping if isinstance(mapping, dict) else {}
-            mapping = {_canon_value_token(str(k)).lower(): v for k, v in mapping.items()}
+            mapping = {canonical_token(k).lower(): v for k, v in mapping.items()}
 
             def _label_of(x, _m=mapping):
                 # Observed values are canonicalised + lowercased exactly like
@@ -1464,7 +1411,7 @@ def _detect_stratifiers():
                 # the dictionary label is used whenever one is declared.
                 if pd.isna(x):
                     return None
-                key = _canon_value_token(str(x)).lower()
+                key = canonical_token(x).lower()
                 return _m.get(key, key)
 
             ser = data[col].map(_label_of)
@@ -1740,7 +1687,7 @@ def variable_eda(df, vars_details):
                 # lowercased before counting, so dictionary keys must be
                 # normalised the same way or lookups miss (e.g. categories
                 # declared without "=" are stored with uppercase keys).
-                categories_mapping = {_canon_value_token(str(k)).lower(): v for (k, v) in categories_mapping.items()}
+                categories_mapping = {canonical_token(k).lower(): v for (k, v) in categories_mapping.items()}
 
                 # The v2 structured measures are the single source of truth;
                 # the panel below only RENDERS them.
@@ -2220,48 +2167,62 @@ def _convert_numeric(val):
         except (ValueError, TypeError):
             return val
 
-vars_to_stats, structured_stats = variable_eda(data, vars_details)
-meta_data_enriched = integrate_eda_with_metadata(vars_to_stats)
-json_dicts = dataframe_to_json_dicts(meta_data_enriched)
+# ---- The outputs, each written in a step of its own ---------------------------
+# A step that fails is recorded (failed-steps.txt, printed, and a processing
+# note in data_issues.json and in the quality report) and the steps after it
+# still run, so one failure never costs the other outputs; the outputs the
+# explorer reads come first. The script still ends normally, so its outputs and
+# failed-steps.txt reach whoever runs it.
+failed_steps = []
 
-try:
-    stratifier_meta = stratified_analysis(structured_stats)
+def _step(name, func, *args, default=None):
+    try:
+        return func(*args)
+    except Exception as e:
+        failed_steps.append("%s: %s: %s" % (name, type(e).__name__, e))
+        print("Step failed - %s: %s: %s" % (name, type(e).__name__, e), flush=True)
+        data_issues.append("Processing step failed - %s: %s: %s" % (name, type(e).__name__, e))
+        return default
+
+vars_to_stats, structured_stats = _step("statistics and charts per variable", variable_eda, data, vars_details,
+                                        default=({}, {}))
+stratifier_meta = _step("stratified analysis", stratified_analysis, structured_stats, default={})
+if stratifier_meta:
     print("Stratified analysis complete:", list((stratifier_meta.get('stratifiers') or {}).keys()), flush=True)
-except Exception as e:
-    print("Stratified analysis failed:", e)
-    data_issues.append(f"Stratified analysis failed: {str(e)}")
-    stratifier_meta = {}
+_step("eda_output_v2 (the statistics the explorer reads)", write_structured_v2, structured_stats, stratifier_meta)
 
-try:
-    write_structured_v2(structured_stats, stratifier_meta)
-except Exception as e:
-    print("Failed to write v2 structured EDA output:", e)
-    data_issues.append(f"Failed to write v2 structured EDA output: {str(e)}")
+def _write_flat_outputs():
+    dataframe_to_json_dicts(integrate_eda_with_metadata(vars_to_stats))
 
-with open('/output/data_issues.json', 'w') as json_file:
-    json.dump(data_issues, json_file, indent=4)
+_step("eda_output_flat_v2 and meta_data_enriched.csv", _write_flat_outputs)
+
+def _write_data_issues():
+    with open('/output/data_issues.json', 'w') as json_file:
+        json.dump(data_issues, json_file, indent=4, default=str)
+
+_step("data_issues.json", _write_data_issues)
 
 # ---- The data-quality report: c2's checks and c3's processing notes ---------
 # c3's notes that only repeat a c2 finding (unreadable values) are left out.
-try:
-    with open("/input/c2_save_to_json/data_quality_issues.json", encoding="utf-8") as _fh:
-        _quality = json.load(_fh)
-except Exception as _e:
-    _quality = {"issues": [], "error": str(_e)}
-_quality_issues = list(_quality.get("issues") or [])
-if _quality.get("error"):
-    _quality_issues.append({"source": "clean room", "category": "processing", "type": "processing.note",
-                            "label": "Processing note", "spec": "", "level": "info", "variable": "",
-                            "message": "c2's data-quality checks could not be read: %s" % _quality["error"],
-                            "n_affected": None, "pct_affected": None, "cells": []})
-for _note in data_issues[_c3_notes_start:]:
-    _note = str(_note)
-    if re.match(r"Column \\S+: (\\d+ value\\(s\\) are present but could not be read|cell-state counts)", _note):
-        continue
-    _quality_issues.append({"source": "clean room", "category": "processing", "type": "processing.note",
-                            "label": "Processing note", "spec": "", "level": "info", "variable": "",
-                            "message": _note, "n_affected": None, "pct_affected": None, "cells": []})
-try:
+def _write_quality_report():
+    try:
+        with open("/input/c2_save_to_json/data_quality_issues.json", encoding="utf-8") as _fh:
+            _quality = json.load(_fh)
+    except Exception as _e:
+        _quality = {"issues": [], "error": str(_e)}
+    _quality_issues = list(_quality.get("issues") or [])
+    if _quality.get("error"):
+        _quality_issues.append({"source": "clean room", "category": "processing", "type": "processing.note",
+                                "label": "Processing note", "spec": "", "level": "info", "variable": "",
+                                "message": "c2's data-quality checks could not be read: %s" % _quality["error"],
+                                "n_affected": None, "pct_affected": None, "cells": []})
+    for _note in data_issues[_c3_notes_start:]:
+        _note = str(_note)
+        if re.match(r"Column \\S+: (\\d+ value\\(s\\) are present but could not be read|cell-state counts)", _note):
+            continue
+        _quality_issues.append({"source": "clean room", "category": "processing", "type": "processing.note",
+                                "label": "Processing note", "spec": "", "level": "info", "variable": "",
+                                "message": _note, "n_affected": None, "pct_affected": None, "cells": []})
     write_quality_report(
         _quality_issues, "/output/data_quality_report.txt", "/output/data_quality_issues.csv",
         "DATA QUALITY REPORT - {cohort_id}",
@@ -2269,8 +2230,13 @@ try:
          "Data: %s rows, %s columns, read as %s." % (_quality.get("n_rows", "?"), _quality.get("n_columns", "?"), _quality.get("format", "?")),
          "Row numbers are %s." % _quality.get("row_numbering", "the rows of the data file"),
          "The same issues, one per line, are in data_quality_issues.csv."])
-except Exception as _e:
-    print("Failed to write the data-quality report:", _e)
+
+_step("data_quality_report.txt and data_quality_issues.csv", _write_quality_report)
+
+if failed_steps:
+    with open('/output/failed-steps.txt', 'w', encoding='utf-8') as _fh:
+        _fh.write("Some steps of this script failed; the outputs of the other steps were written.\\n\\n"
+                  + "\\n".join(failed_steps) + "\\n")
 """
     return (raw_script.replace("{shared_helpers}", _SHARED_HELPERS)
             .replace("{quality_checks}", _QUALITY_CHECKS)
@@ -2328,7 +2294,7 @@ except Exception:
 
 vars_details = pd.read_json("/input/c2_save_to_json/variable_details.json")
 
-raw_data, _load_info, _unused = read_or_stop(data="/input/{cohort_id}")
+raw_data, _load_info, metadata_dictionary = read_or_stop(data="/input/{cohort_id}", dictionary="/input/{cohort_id}-metadata")
 load_notes = list(_load_info["notes"])
 raw_data.columns = [str(c).lower().strip() for c in raw_data.columns]
 for _note in load_notes:
@@ -2377,16 +2343,10 @@ for v in list(vars_details.columns):
     }
 
 # ---- Identify the patient-id column (never charted/shown) -----------------
-_PATIENT_OMOP_IDS = ('4086934', '40757164')
-_PATIENT_CONCEPT_CODE = 'snomed:184107009'
-_PATIENT_ID_CODES = tuple(['omop:' + pid for pid in _PATIENT_OMOP_IDS] + list(_PATIENT_OMOP_IDS))
-patient_id_col = None
-for v, m in var_meta.items():
-    if (m['omop_id'] in _PATIENT_OMOP_IDS or
-            (m['concept_code'] and m['concept_code'].lower() == _PATIENT_CONCEPT_CODE) or
-            (m['concept_code'] and m['concept_code'].lower().strip() in _PATIENT_ID_CODES)):
-        patient_id_col = v
-        break
+# The variable the dictionary marks as the participant identifier
+# (is_patient_id, the rule of every clean-room script).
+_marked_ids = {n.strip().lower() for n in patient_id_variables(metadata_dictionary)}
+patient_id_col = next((v for v in var_meta if v in _marked_ids), None)
 
 # ---- Identify longitudinal families ----------------------------------------
 def _visit_label(m):
@@ -3024,39 +2984,17 @@ df, _load_info, dictionary_df = read_or_stop(data="/input/{cohort_id}", dictiona
 for _note in _load_info['notes']:
     print("Data loading:", _note)
 
-# Find the patient ID variable: OMOP ID 4086934 or 40757164 first, then the
-# patient-id concept in the VARIABLE CONCEPT CODE column (snomed:184107009,
-# or the OMOP concept codes as the last fallback).
-patient_id_var = None
-varname_cols = [x for x in ['VARIABLE NAME', 'VARIABLENAME', 'VAR NAME'] if x in dictionary_df.columns]
-if varname_cols:
-    varname_col = varname_cols[0]
-    if 'VARIABLE OMOP ID' in dictionary_df.columns:
-        patient_id_rows = dictionary_df[dictionary_df['VARIABLE OMOP ID'].isin(['4086934', '40757164'])]
-        if not patient_id_rows.empty:
-            patient_id_var = patient_id_rows.iloc[0][varname_col]
-            print(f"Found patient ID variable by OMOP ID: {patient_id_var}")
-    else:
-        print("'VARIABLE OMOP ID' column not found in metadata dictionary")
-    if patient_id_var is None and 'VARIABLE CONCEPT CODE' in dictionary_df.columns:
-        codes = dictionary_df['VARIABLE CONCEPT CODE'].astype(str).str.strip().str.lower()
-        code_rows = dictionary_df[codes.isin(['snomed:184107009', '184107009', 'omop:4086934', '4086934', 'omop:40757164', '40757164'])]
-        if not code_rows.empty:
-            patient_id_var = code_rows.iloc[0][varname_col]
-            print(f"Found patient ID variable via concept code: {patient_id_var}")
-    if patient_id_var is None:
-        print("No patient ID variable found in metadata dictionary (OMOP ID 4086934 / concept code)")
+# The participant identifier: the column(s) of the variables the dictionary marks
+# as such (is_patient_id, the rule of every clean-room script), matched without
+# case and spaces. The sample is uploaded into other clean rooms, where analysts
+# read it: when the dictionary marks no identifier but a column's name looks like
+# one, this script stops (stop_if_identifier_unknown) rather than guess.
+PII_COLUMNS = identifier_columns(df, dictionary_df)
+stop_if_identifier_unknown(df, PII_COLUMNS, dictionary_df, "The shuffled sample")
+if PII_COLUMNS:
+    print(f"Participant identifier column(s) to be removed: {PII_COLUMNS}")
 else:
-    print("Could not find variable name column in metadata dictionary")
-
-# EXPLICITLY DEFINE PII COLUMNS TO REMOVE
-# Modify this list based on the cohort
-PII_COLUMNS = []
-
-# Add the patient ID variable to PII columns if found
-if patient_id_var:
-    PII_COLUMNS.append(patient_id_var)
-    print(f"Added {patient_id_var} to PII columns to be removed")
+    print("No variable is marked as the participant identifier, and no column looks like one")
 
 # Store original shape
 original_rows = len(df)
@@ -3192,7 +3130,8 @@ summary = summary_template.format(
     len(df_sample),
     n_values_capped,
     n_vars_capped,
-    ', '.join(columns_to_drop) if columns_to_drop else 'None'
+    ', '.join(columns_to_drop) if columns_to_drop else
+    'None (no variable is marked as the participant identifier, and no column looks like one)'
 )
 
 with open('/output/shuffle_summary.txt', 'w') as f:

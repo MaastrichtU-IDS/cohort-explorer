@@ -284,6 +284,20 @@ def load_all_data(cohorts):
         if found:
             problems.extend(found)
             continue
+        # The spec's numeric variables must hold numbers with a decimal point:
+        # a decimal comma would leave the value out (decimal_comma_problems).
+        numeric, codes = [], {}
+        for hv in HVARS.values():
+            member = (hv.get("members") or {}).get(c) or {}
+            col = find_column(df, member["var_name"]) if hv.get("type") == "numeric" and member.get("var_name") else None
+            if col is not None:
+                numeric.append(col)
+                codes[str(col).strip().lower()] = list(member.get("missing_codes") or [])
+        numbers = decimal_comma_problems(df, numeric, info, codes)
+        if numbers:
+            problems.append("The data of %s (%s) writes numbers in a way the scripts do not read:\n" % (c, path)
+                            + "\n".join("- " + p for p in numbers))
+            continue
         for note in info["notes"]:
             log("%s: %s" % (os.path.basename(path), note))
         log("%s: read as %s, %d rows x %d columns" % (os.path.basename(path), info["format"], df.shape[0], df.shape[1]))

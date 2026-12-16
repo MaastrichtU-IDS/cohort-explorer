@@ -111,19 +111,25 @@ with open(log_file, "a") as log:
     log.write("Loaded metadata dictionary with {{}} variables ({{}} with declared missing codes)\\n".format(
         len(metadata_df), len(missing_codes_by_var)))
 
-# ID column name is passed from the room creation code (discovered using SNOMED/OMOP codes)
-# Replace ID column with synthetic IDs
-# IMPORTANT: Rows with the same original ID must get the same synthetic ID
+# The participant identifier: the column(s) the dictionary marks as such
+# (is_patient_id, the rule of every clean-room script), else the one named when
+# the room was created (the same rule, on the explorer's copy of the dictionary).
+# It is replaced with synthetic IDs below; rows with the same original ID get the
+# same synthetic ID. The airlock sample is seen by the analysts: when no
+# identifier is known but a column's name looks like one, this script stops
+# (stop_if_identifier_unknown) rather than guess.
 id_column_expected = "{id_variable_name if id_variable_name else ''}"
-
-# Case-insensitive matching to find the actual column name in the data
-id_column = None
-if id_column_expected:
-    id_col_lower = id_column_expected.lower().strip()
-    for col in df.columns:
-        if col.lower().strip() == id_col_lower:
-            id_column = col
-            break
+id_columns = identifier_columns(df, metadata_df)
+if not id_columns and id_column_expected:
+    id_columns = [col for col in df.columns if col.lower().strip() == id_column_expected.lower().strip()]
+stop_if_identifier_unknown(df, id_columns, metadata_df, "The airlock sample")
+id_column = id_columns[0] if id_columns else None
+if len(id_columns) > 1:
+    # Several variables are marked as the identifier: the first becomes the
+    # synthetic ID, the others are left out of the fragment.
+    df = df.drop(columns=id_columns[1:])
+    with open(log_file, "a") as log:
+        log.write("Further identifier column(s) left out: {{}}\\n".format(id_columns[1:]))
 
 with open(log_file, "a") as log:
     if id_column:

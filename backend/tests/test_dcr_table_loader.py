@@ -5,6 +5,7 @@ not imported as part of the backend.
 """
 
 import datetime as dt
+import gzip
 import zipfile
 from pathlib import Path
 
@@ -201,6 +202,36 @@ def test_zip_of_spss_and_csv(loader, sav_path, tmp_path):
     assert df.iloc[:3].to_dict("list") == df.iloc[3:].reset_index(drop=True).to_dict("list")
 
 
+def test_zip_files_must_name_their_columns_alike(loader, tmp_path):
+    archive = tmp_path / "cohort"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("a.csv", "id,Age,bmi\nA1,61,24\n")
+        zf.writestr("b.csv", "id,age,bmi,sex\nB1,70,22,1\n")        # "age" would become a second column
+        zf.writestr("c.csv", "id,Age,bmi\nC1,55\n")                   # a short row
+    with pytest.raises(loader["StructureProblem"]) as err:
+        loader["load_table"](str(archive))
+    assert err.value.problems == [
+        "b.csv does not name its columns as a.csv does (written differently: 'Age' in a.csv is 'age' here; "
+        "not in a.csv: 'sex'). The files of an archive are stacked under one header, so they must name their "
+        "columns exactly alike (in any order).",
+        "c.csv: The header has 3 columns, but 1 row(s) have a different number of values (rows are counted as in "
+        "a spreadsheet, the header being row 1): row 2 has 2. A row with more values usually holds the separator "
+        "inside a value that is not quoted (such as a decimal comma in a comma-separated file); a row with fewer "
+        "values usually comes from a value holding a line break without quotes, which splits one row in two, or "
+        "from a line that was cut short."]
+
+
+def test_a_file_mixing_two_encodings_stops(loader, tmp_path):
+    path = tmp_path / "cohort"
+    path.write_bytes("id,city\nA1,Zürich\n".encode("utf-8") + "A2,Mödling\nA3,Wien\n".encode("cp1252"))
+    with pytest.raises(loader["StructureProblem"], match=r"mixes two encodings: it is UTF-8 text except on 1 "
+                                                         r"line\(s\) of the file \(3\)"):
+        loader["load_table"](str(path))
+    # One encoding throughout, UTF-8 or Windows-1252, reads as before.
+    path.write_bytes("id,city\nA1,Zürich\nA2,Mödling\n".encode("cp1252"))
+    assert loader["load_table"](str(path))[0]["city"].tolist() == ["Zürich", "Mödling"]
+
+
 # ---------------------------------------------------------------------------
 # Parsing and type inference
 # ---------------------------------------------------------------------------
@@ -247,6 +278,8 @@ def test_ambiguous_day_month_order_is_reported(loader):
     (["08:30:00", "09:15:00"], "categorical"),               # times of day are not dates
     ([f"word{i}" for i in range(30)], "text"),
     ([str(i) for i in range(30)] + ["n/a"], "float"),        # one stray annotation
+    ([f"w{i}" for i in range(13)], "categorical"),           # 13 distinct values at most...
+    ([f"w{i}" for i in range(14)], "text"),                  # ...for a categorical column
 ])
 def test_infer_column_type(loader, tokens, expected):
     assert loader["infer_column_type"](tokens)[0] == expected
@@ -283,6 +316,8 @@ def test_spss_with_older_pyreadstat(loader, sav_path, monkeypatch):
 @pytest.mark.parametrize("value, expected", [
     ("1", "1"), ("1.0", "1"), ("1.00", "1"), (" 1 ", "1"), (2.0, "2"), ("72.50", "72.5"),
     ("1e3", "1000"), ("-0.0", "0"), ("abc", "abc"), ("", ""), (None, ""),
+    ("12345678901234567", "12345678901234567"),               # exact, not rounded through a float
+    ("1e5000", "1e5000"),                                     # absurd magnitudes compared as written
 ])
 def test_canonical_token(loader, value, expected):
     assert loader["canonical_token"](value) == expected
@@ -400,3 +435,152 @@ def test_a_stop_is_passed_down_the_chain(loader, tmp_path):
     _d, _i, _dic, problems = loader["read_inputs"](data=str(upstream / "dataset.csv"), data_name="The airlock sample")
     assert problems == [f"The airlock sample ({upstream / 'dataset.csv'}) was not made: the node that makes it "
                         "stopped. Its message:\n\nRow 3 has 5 values."]
+
+
+def test_numbers_with_a_decimal_comma_stop_the_script(loader, tmp_path):
+    # A semicolon-separated export: every row fits its header, but 72,5 is no number to the scripts.
+    data = tmp_path / "cohort"
+    data.write_text("id;weight;height;note;bmi\n"
+                    "A1;72,5;1.80;7,5 cm;-9\n"
+                    "A2;80,25;1,75;ok;24.1\n"
+                    "A3;65;1.62;;22.0\n", encoding="utf-8")
+    dictionary = tmp_path / "cohort_metadata_dictionary"
+    dictionary.write_text("VARIABLENAME,VARIABLELABEL,VARTYPE,MISSING\n"
+                          "id,Identifier,STR,\nweight,Weight,FLOAT,\nheight,Height,FLOAT,\n"
+                          "note,Note,STR,\nbmi,BMI,FLOAT,-9\n", encoding="utf-8")
+    _d, _i, _dic, problems = loader["read_inputs"](data=str(data), dictionary=str(dictionary))
+    # weight: all its decimals with a comma; height: mixed; note (STR) is not looked at.
+    assert problems == [
+        f"The data file ({data}) writes numbers in a way the scripts do not read:\n"
+        "- weight writes its decimals with a comma (2 values, on row(s) 2, 3).\n"
+        "- height mixes decimal points (2 values) and decimal commas (1 values, on row(s) 3).\n"
+        "- The scripts read numbers with a decimal point only (72.5, not 72,5), so these values would be left "
+        "out of the statistics and of the outlier capping. Export the file with a decimal point and without "
+        "thousands separators, or correct the values on the rows listed."]
+
+
+@pytest.fixture(scope="module")
+def eda_helpers():
+    """The helpers c2 and c3 share (eda_scripts._SHARED_HELPERS: the reader and its token rules), run as the scripts run them."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("eda_scripts", LOADER_PATH.with_name("eda_scripts.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    namespace: dict = {}
+    exec(compile(module._SHARED_HELPERS, "eda helpers", "exec"), namespace)  # noqa: S102 (run as the scripts run it)
+    return namespace
+
+
+def test_eda_counts_missing_codes_as_the_quality_checks_do(eda_helpers):
+    raw = pd.Series(["999", "999.0", "999.00", "1.0", "", "  ", "x", "-1", "12345678901234567"])
+    comp, valid = eda_helpers["classify_series"](raw, ["999", "999.0", "-1"], "categorical")
+    assert (comp["n_coded_missing"], comp["n_empty"], comp["n_valid"]) == (4, 2, 3)
+    assert comp["coded_missing_by_code"] == {"999": 3, "-1": 1}       # "999.0" is the same code as "999"
+    assert sorted(valid.tolist()) == ["1", "12345678901234567", "x"]   # exact, one spelling per code
+    mask = eda_helpers["missing_code_mask"](raw, ["999", "999.0", "-1"])
+    assert int(mask.sum()) == comp["n_coded_missing"]
+
+
+# ---------------------------------------------------------------------------
+# Files the scripts do not read: named, with what to upload instead
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("content, message", [
+    (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 64, r"an Excel workbook in the old \.xls format"),
+    (b"<stata_dta><header><release>118</release>", r"a Stata data file \(\.dta\)"),
+    (b"\x00" * 12 + b"\xc2\xea\x81\x60" + b"\x00" * 64, r"a SAS data file \(\.sas7bdat\)"),
+    (b"PAR1" + b"\x00" * 32 + b"PAR1", r"a Parquet file"),
+    (b"%PDF-1.7\n1 0 obj\n", r"a PDF document"),
+    (gzip.compress(b"id,age\nA1,61\n"), r"a gzip-compressed file"),
+    (b"ASCII SPSS PORT FILE" + b" " * 100, r"an SPSS portable file \(\.por\)"),
+    ("id\tage\nA1\t61\n".encode("utf-16"), r"text in UTF-16 \(as Excel's \"Unicode text\" export writes it\)"),
+    (b"id,age\nA1,6\x001\n", r"not a text file \(it holds NUL bytes"),
+    (b"sep=;\nid;age\nA1;61\n", r"The first line of the file, sep=;, is Excel's separator hint, not the header"),
+])
+def test_files_the_scripts_do_not_read_are_named(loader, tmp_path, content, message):
+    path = tmp_path / "cohort"
+    path.write_bytes(content)
+    with pytest.raises(loader["StructureProblem"], match=message):
+        loader["load_table"](str(path))
+
+
+def test_office_documents_and_zip_archives(loader, tmp_path):
+    def archive(name, members):
+        path = tmp_path / name
+        with zipfile.ZipFile(path, "w") as zf:
+            for member, text in members.items():
+                zf.writestr(member, text)
+        return str(path)
+
+    with pytest.raises(loader["StructureProblem"], match=r"an Excel workbook \(\.xlsx\).*CSV UTF-8"):
+        loader["load_table"](archive("book", {"[Content_Types].xml": "<x/>", "xl/workbook.xml": "<x/>"}))
+    with pytest.raises(loader["StructureProblem"], match=r"an OpenDocument spreadsheet \(\.ods\)"):
+        loader["load_table"](archive("sheet", {"mimetype": "application/vnd.oasis.opendocument.spreadsheet"}))
+    with pytest.raises(loader["StructureProblem"], match=r"holds no CSV or SPSS file .*: it holds data\.xlsx, "
+                                                         r"notes/readme\.pdf\."):
+        loader["load_table"](archive("bundle", {"data.xlsx": "x", "notes/readme.pdf": "x"}))
+    # A CSV whose first column is PK... is a CSV, not a zip archive.
+    path = tmp_path / "cohort"
+    path.write_text("PK_ID,age\nA1,61\n", encoding="utf-8")
+    assert loader["load_table"](str(path))[0].to_dict("list") == {"PK_ID": ["A1"], "age": ["61"]}
+
+
+def test_spss_files_that_cannot_be_read(loader, sav_path, monkeypatch):
+    real = pyreadstat.read_sav
+
+    def wrong_encoding(path, **kwargs):
+        if kwargs.get("metadataonly"):
+            return real(path, metadataonly=True)
+        raise RuntimeError("Unable to convert string to the requested encoding (invalid byte sequence)")
+
+    monkeypatch.setattr(pyreadstat, "read_sav", wrong_encoding)
+    with pytest.raises(loader["StructureProblem"], match=r"The SPSS file declares its text as UTF-8, but some of "
+                                                         r"its text .* is in another encoding .*Unicode mode on"):
+        loader["load_table"](str(sav_path))
+
+    def damaged(path, **kwargs):
+        raise RuntimeError("Invalid file, or file has unsupported features")
+
+    monkeypatch.setattr(pyreadstat, "read_sav", damaged)
+    with pytest.raises(loader["StructureProblem"], match=r"starts like an SPSS \.sav file but could not be read "
+                                                         r"\(RuntimeError: Invalid file.*damaged or cut short"):
+        loader["load_table"](str(sav_path))
+
+
+# ---------------------------------------------------------------------------
+# The participant identifier
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("omop_id, concept_code, expected", [
+    ("4086934", "", True), ("4086934.0", "", True), (40757164, None, True), (" 40757164 ", "", True),
+    ("14086934", "", False), ("3022304", "", False), (None, None, False), ("", "", False),
+    ("", "snomed:184107009", True), ("", "SNOMED:184107009", True), ("", "omop:4086934", True),
+    ("", "184107009", True), ("", "snomed: 184107009", True), ("", "snomed:184107009|loinc:1234-5", True),
+    ("", "snomed:1184107009", False), ("", "loinc:1234-5", False),
+])
+def test_is_patient_id(loader, omop_id, concept_code, expected):
+    assert loader["is_patient_id"](omop_id, concept_code) is expected
+
+
+def test_identifier_columns_and_the_stop_when_none_is_marked(loader, monkeypatch):
+    stops = []
+    monkeypatch.setitem(loader, "stop_run", lambda message, output_dir="/output": stops.append(message))
+    marked = loader["check_dictionary"](pd.DataFrame({
+        "VARIABLENAME": ["PatientID", "age"], "VARIABLELABEL": ["Patient", "Age"], "VARTYPE": ["STR", "INT"],
+        "Variable OMOP ID": ["4086934.0", "3022304"]}))
+    data = pd.DataFrame({"patientid ": ["A1"], "age": ["61"], "record_id": ["R1"]})
+    assert loader["identifier_columns"](data, marked) == ["patientid "]       # without case and spaces
+    unmarked = marked.assign(**{"VARIABLE OMOP ID": ["", "3022304"]})
+    # Marked: nothing to stop on. Not marked, but a column looks like an identifier: stop.
+    loader["stop_if_identifier_unknown"](data, ["patientid "], marked, "The shuffled sample")
+    assert stops == []
+    loader["stop_if_identifier_unknown"](data, [], unmarked, "The shuffled sample")
+    assert stops == [
+        "No variable of the data dictionary is marked as the participant identifier, and these columns of the data "
+        "look like one: patientid , record_id. The shuffled sample is shared with people who are not the data "
+        "owners, so it is not made without knowing which column to leave out. Mark the identifier in the cohort's "
+        "data dictionary (VARIABLE OMOP ID 4086934, or VARIABLE CONCEPT CODE snomed:184107009), give the corrected "
+        "dictionary to this clean room, and run this script again."]
+    # No identifier marked and none that looks like one: the sample is made.
+    loader["stop_if_identifier_unknown"](data[["age"]], [], unmarked, "The shuffled sample")
+    assert len(stops) == 1
