@@ -10,7 +10,7 @@
 
 import React, {useState} from 'react';
 import Link from 'next/link';
-import {Activity, AlertTriangle, Archive, Calendar, Cloud, CheckSquare, Download, GitMerge, Grid, Layers, Play, Shield} from 'react-feather';
+import {Activity, AlertTriangle, Archive, Calendar, Cloud, CheckSquare, Download, GitMerge, Grid, Layers, Play, Search, Shield} from 'react-feather';
 import {apiUrl} from '@/utils';
 import AdminOnly from '@/components/AdminOnly';
 
@@ -64,6 +64,13 @@ const SECTIONS: Section[] = [
         icon: <Layers size={18} />,
         description:
           'Variables grouped by concept name, concept code or OMOP id, so a concept that several cohorts map differently stands out from one they agree on.',
+      },
+      {
+        title: 'OMOP concept lookup',
+        href: '/omop-concept',
+        icon: <Search size={18} />,
+        description:
+          'One concept code or OMOP id as the local OMOP graph and Athena know it: the validator\'s verdict for a code and id pair, the id\'s edges in the graph next to Athena\'s relationships, and whether the non-standard check (S12) flags it.',
       },
       {
         title: 'Mapping comparison',

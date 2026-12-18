@@ -34,6 +34,7 @@ from src.upload import init_triplestore
 from src.upload import router as upload_router
 from src.monitoring import run_periodic_monitoring
 from src.admin import router as admin_router
+from src.omop_concept import router as omop_concept_router
 from src.docs import router as docs_router
 from src.nocode import router as nocode_router
 
@@ -114,6 +115,7 @@ app.include_router(nocode_router, tags=["nocode"])
 app.include_router(mapping_maintenance_router, prefix="/api", tags=["mapping"])
 app.include_router(mapping_cache_admin_router, prefix="/api", tags=["admin"])
 app.include_router(word_cloud_admin_router, prefix="/api", tags=["admin"])
+app.include_router(omop_concept_router, prefix="/api", tags=["admin"])
 app.include_router(concept_expansion_router, prefix="/api", tags=["explore"])
 app.include_router(metadata_clustering_router, prefix="/api", tags=["metadata-clustering"])
 app.include_router(llm_decisions_router, prefix="/api", tags=["llm-decisions"])
